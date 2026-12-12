@@ -11,6 +11,7 @@ import traceback
 import zipfile
 
 import bridge
+import batch
 import contract
 import navigation
 from catalog import make_catalog, relations
@@ -288,10 +289,16 @@ def produce(args, root, work, out, plan):
             "recovery": recovery, "restored": [r for r in recovery if r["kind"] == "requested_restore" and r.get("verified")],
             "index": sig, "case_id": case_id}
     exports = bridge.export_rows(out, plan, data, warn, previous)
+    audit = batch.compare(root, rows, safe)
+    if audit["status"] in ("source_drift", "unavailable"):
+        warn("source_changed_before_comparison", source=audit["path"], action="review original and rebuild")
+    data["byte_audit"] = audit
+    write(out / "byte-audit.json", audit)
+    write(out / "review-batch.html", batch.page(data, audit))
     write(out / "recovery.json", recovery)
     write(out / "issues.json", issues)
     reports = ["manifest.jsonl", "documents.json", "versions.json", "relations.json", "aliases.json",
-               "catalog.csv", "tree.txt", "coverage.json",
+               "catalog.csv", "tree.txt", "coverage.json", "byte-audit.json", "review-batch.html",
                "changes.jsonl", "searches.json", "index.sqlite", "recovery.json", "issues.json", "settings.json",
                *exports]
     if plan.get("package"):

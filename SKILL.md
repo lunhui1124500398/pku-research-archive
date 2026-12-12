@@ -46,7 +46,9 @@ python run.py --finalize
 
 此步自动核验、回放查询、补 case_id 并安装 `/app/output/result.json`。手写的附件加 `--include 附记.md`，可重复。检查 contract_check.json、实际文件、字段类型、原始 ID 和数量。核心核验通过仅说明列出的项目吻合。复杂合同和科学判断还需执行者核对。最终写入后勿再运行入库或修复，会刷新中间结果。
 
-## 碰到这些情况再展开
+交接时可附 review-batch.html 供人查阅，byte-audit.json 列出同名异件、改名副本和逐字节比较。只引用本批实际核过的数据，未比较或无差异都照实说明。不要把这些文件替代合同要求的产物。
+
+## 按需选用
 
 - 不明目录先 `python run.py --inspect --skip '禁读路径'`，看 `/app/work/inspect.json` 与提取文本。未给表时改用 `"documents":{"A":"原件/a.txt","B":{"source":"b.txt","aliases":["旧名"],"metadata":{"year":2020},"evidence":"表.csv#L3"}}`。无登记或指定实体时按 SHA-256 分组，注意排除辅助材料。
 - 路径相对输入，目标相对输出。`registry` 可加 `"prefix":"材料"`，`registered_relative/source_relative` 分别取相对该目录的登记与实存路径。`registered/source` 保留相对输入路径。按登记摘要找回缺件，`{name}` 取登记名。指定恢复用 `"restore":[{"doc":"A","path":"恢复/{name}"}]`，演练单列。

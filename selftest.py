@@ -67,6 +67,17 @@ def test(base):
     assert not out.exists() and "内部.txt" not in (work / "inspect.json").read_text(encoding="utf8")
     result = run("--plan", plan)
     assert result["verified"] and result["status"] == "partial" and result["archived"] == 3
+    audit = get(out / "byte-audit.json")
+    assert audit["compared_pairs"] == 6 and audit["files"] == 4
+    assert audit["counts"]["basename"] == dict(true_match=0,false_merge=1,missed_copy=1,true_distinct=4)
+    assert audit["counts"]["sha256"] == dict(true_match=1,false_merge=0,missed_copy=0,true_distinct=5)
+    assert run("--verify")["pairs_rechecked"]==6
+    page = out / "review-batch.html"
+    original = page.read_bytes()
+    assert "内部.txt" not in original.decode("utf8")
+    page.write_bytes(original + b"!")
+    assert not run("--verify",rc=2)["ok"]
+    page.write_bytes(original)
     docs = get(out / "documents.json")
     assert all(not x["missing"] and x["provenance"]["batch"]["column"] == "批号" for x in docs)
     rel = get(out / "relations.json")

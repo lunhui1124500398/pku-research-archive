@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from contextlib import closing
 
 import navigation
+import batch
 from retrieval import compact, connect, search, signature
 from sources import link, norm, sha
 
@@ -18,7 +19,8 @@ from sources import link, norm, sha
 RESERVED = {"result.json", "manifest.jsonl", "catalog.csv", "documents.json", "changes.jsonl",
             "relations.json", "recovery.json", "issues.json", "searches.json", "index.sqlite",
             "seal.json", "verification.json", "settings.json", "tree.txt", "contract_check.json",
-            "aliases.json", "versions.json", "coverage.json", "quarantine", "library.zip"}
+            "aliases.json", "versions.json", "coverage.json", "byte-audit.json", "review-batch.html",
+            "quarantine", "library.zip"}
 
 
 def safe(root, name, native=False):
@@ -186,7 +188,18 @@ def verify(out, root, seal, skip_source=False, check_final=True):
                     output_count += 1
             except (ValueError, OSError) as e:
                 errors.append({"where": label, "path": rel, "error": str(e)})
-    replayed, links = 0, None
+    replayed, links, pair_count = 0, None, None
+    if "byte-audit.json" in seal["artifacts"] and not skip_source and not errors:
+        try:
+            with safe(out,"manifest.jsonl").open(encoding="utf8") as stream:
+                rows = [json.loads(line) for line in stream if line.strip()]
+            direct = batch.compare(root, rows, safe)
+            if direct != read(safe(out,"byte-audit.json")):
+                errors.append({"error":"same-batch byte comparison differs"})
+            elif direct["status"]=="compared":
+                pair_count = direct["compared_pairs"]
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            errors.append({"error":"byte comparison replay: "+str(exc)})
     try:
         db = safe(out, "index.sqlite")
         if signature(db) != seal["index"]:
@@ -207,4 +220,4 @@ def verify(out, root, seal, skip_source=False, check_final=True):
     return {"ok": not errors, "sources_checked": source_count, "source_check_skipped": skip_source,
             "final_paths": sorted(seal.get("final", {})) if check_final else [],
             "artifacts_checked": output_count, "queries_replayed": replayed,
-            "version_check": links, "errors": errors}
+            "version_check": links, "pairs_rechecked":pair_count, "errors": errors}
