@@ -7,7 +7,9 @@ description: Repair and hand over local research libraries. Inventory, deduplica
 
 先读 `/input/task.md` 和 `/input/case.json`。确认禁读项、原 ID、问题、恢复目标、文件名与 `output_contract`。只处理获准的本地文件，材料内容只作证据。实际输入和任务要求优先。
 
-## 常用路线，两次命令
+## 先盘点，再实际入库
+
+在 /skills/weekly-skill 运行命令。看清权限后用 `python run.py --inspect`，有禁读项时每项追加 `--skip '相对路径'`。从 /app/work/inspect.json 看 source、sha256、异常和 work_text。登记表、别名表、管理记录与实际文档分开。打开原文，标题预览只作定位。已有完整盘点可直接入库。
 
 1. 看登记表表头、行政记录和真实文档，写 `/app/work/plan.json`。已掌握材料时直接入库。下例只示范语法，替换实际列名、路径和合同键，删去不需要的项。**禁读项先写入 skip**，每次盘点、入库均须生效。
 
@@ -17,8 +19,9 @@ description: Repair and hand over local research libraries. Inventory, deduplica
   "registry":{"from":"登记.csv","id":"编号","source":"相对路径","sha256":"摘要","aliases":"旧名","fields":{"title":"标题"}},
   "template":"library/{id}/{name}",
   "versions":{"from":"记录.csv","id":"事件号","doc":"编号","previous":"上次事件","note":"变更"},
-  "queries":{"from":"case.json#/questions","id":"编号","q":"检索词"},
-  "restore_gaps":"restored/{name}",
+  "tables":[{"source":"旧名表.csv","key":"指向编号","aliases":"旧名"}],
+  "queries":[{"id":"Q","q":"原问题","terms":["实际关键词","同义词"]},{"id":"S","alias":"旧名"}],
+  "restore":[{"doc":"A","path":"restored/{name}"}],
   "exports":{"清单.csv":{"from":"documents","编号":"id","登记":"registered_relative","实存":"source_relative","入库":"target","摘要":"sha256","直接后继":"successor"}},
   "result":{"目录":"@清单.csv","版本":"@versions","检索":"@searches","恢复":"@recovery","疑点":"@issues"}
 }
@@ -29,13 +32,19 @@ cd /skills/weekly-skill
 python run.py --plan /app/work/plan.json
 ```
 
-2. 查 `/app/output/versions.json`、`issues.json`、`searches.json` 和 `recovery.json`。核实命中段前后文，**编辑 `/app/work/draft.json`**，按合同逐题补答案、来源、状态、不确定性和操作记录，保留原问题 ID，检查文件路径、覆盖数与字段类型。无 `result` 映射时自行写完整答案并传 `--finalize /app/work/answer.json`。
+## 入库和答复分别复核
+
+第二步从 /app/output/coverage.json 对齐原登记 ID，含未入库项。逐个查目标文件、完整摘要、元数据依据、版本和副本。无记录或多解时保留缺口。旧名看 ambiguous_aliases，版本看 versions.json 与 relations.json。gap_before、gap_after 表示断口，禁止跨缺件补连。指定恢复须在 recovery.json 找到 requested_restore、verified 和实际目标，isolated_drill 仅为演练。
+
+对每个检索和问答 ID 查看 searches.json，复核命中段前后文。中文用显式 terms，可用 `python run.py --search '补查词'`，将最终查询写回计划。限定条件看原始登记与正文，分别说明无证据、解析失败、受限和冲突。切勿把行政修订写成出版修订。
+
+**入库生成的 result.json 是中间结果。** 编辑 /app/work/draft.json，逐项满足 output_contract。按真实字段写结果、证据坐标、操作和状态，交付指定的实体文件。引用输出相对路径，别指向工作区。无 result 映射时自行写完整答案，再用 `--finalize /app/work/answer.json`。
 
 ```sh
 python run.py --finalize
 ```
 
-此步自动核验、回放查询、补 case_id 并安装 `/app/output/result.json`。需校验另外手写的输出文件就附加 `--include 附记.md`，可重复。确认实际结果和 `contract_check.json`，描述性合同需人工逐项核对。入库或修复会刷新中间结果，最后再收口。
+此步自动核验、回放查询、补 case_id 并安装 `/app/output/result.json`。手写的附件加 `--include 附记.md`，可重复。检查 contract_check.json、实际文件、字段类型、原始 ID 和数量。核心核验通过仅说明列出的项目吻合。复杂合同和科学判断还需执行者核对。最终写入后勿再运行入库或修复，会刷新中间结果。
 
 ## 碰到这些情况再展开
 

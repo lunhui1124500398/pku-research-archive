@@ -218,7 +218,9 @@ def produce(args, root, work, out, plan):
     for request in requests:
         d = by_id.get(request["doc"])
         if not d or not d.get("target"):
-            warn("restore_failed", request=request, action="check admitted document ID")
+            warn("restore_failed", doc=request["doc"], request=request, action="check admitted document ID")
+            recovery.append({"kind":"requested_restore","request":request,"verified":False,
+                             "doc":request["doc"],"reason":"not archived; check availability and permission"})
             continue
         target = destination(d, plan, request["path"])
         rec = admit(safe(out, d["target"]), target, d, "restore")
@@ -278,15 +280,18 @@ def produce(args, root, work, out, plan):
     stale = sorted(set(previous.get("managed", {})) - set(saved))
     if stale:
         warn("previous_paths", paths=stale, action="retained; rerun into empty output for clean delivery")
+    coverage = navigation.reconcile(plan, docs, issues, recovery)
+    write(out / "coverage.json", coverage)
     data = {"documents": docs, "aliases": aliases, "manifest": rows, "versions": rel["versions"],
+            "coverage": coverage,
             "relations": rel, "changes": changes, "searches": searches, "issues": issues,
-            "recovery": recovery, "restored": [r for r in recovery if r["kind"] == "requested_restore"],
+            "recovery": recovery, "restored": [r for r in recovery if r["kind"] == "requested_restore" and r.get("verified")],
             "index": sig, "case_id": case_id}
     exports = bridge.export_rows(out, plan, data, warn, previous)
     write(out / "recovery.json", recovery)
     write(out / "issues.json", issues)
     reports = ["manifest.jsonl", "documents.json", "versions.json", "relations.json", "aliases.json",
-               "catalog.csv", "tree.txt",
+               "catalog.csv", "tree.txt", "coverage.json",
                "changes.jsonl", "searches.json", "index.sqlite", "recovery.json", "issues.json", "settings.json",
                *exports]
     if plan.get("package"):
@@ -316,6 +321,8 @@ def produce(args, root, work, out, plan):
               "version_records": len(rel["versions"]), "queries_executed": len(searches),
               "verified": checked["ok"], "issues_count": len(issues),
               "sources": "manifest.jsonl", "uncertainty": "issues.json", "changes": "changes.jsonl",
+              "coverage": "coverage.json", "declared_or_discovered": len(coverage),
+              "unarchived_ids": [r["id"] for r in coverage if not r["target"]],
               "artifacts": reports + ["verification.json", "seal.json"]}
     if needs_contract:
         result["pending"] = "Agent must read work order, answer questions and apply original output_contract."
@@ -333,7 +340,7 @@ def produce(args, root, work, out, plan):
           "versions": len(rel["versions"]), "queries": len(searches), "verified": checked["ok"],
           "exports": exports, "draft": str(work / "draft.json") if "result" in plan else None,
           "missing": report["missing_hints"], "schema_errors": report["schema_errors"],
-          "issues_count": len(issues), "first_issues": issues[:4]})
+          "unarchived": result["unarchived_ids"], "issues_count": len(issues), "first_issues": issues[:4]})
     return 0 if checked["ok"] and saved else 2
 
 

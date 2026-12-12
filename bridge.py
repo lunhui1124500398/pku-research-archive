@@ -41,7 +41,7 @@ def expand(plan, texts, warn):
         ref = conf.pop("from")
         path, pointer = (ref, "") if ref in texts else ref.rsplit("#", 1) if "#" in ref else (ref, "")
         result["exclude"].append(path)
-        entries, blocked = {}, set()
+        entries, blocked, declared_names = {}, set(), {}
         if kind == "registry":
             fields = conf.pop("fields", {})
             delimiter = conf.pop("delimiter", "|")
@@ -68,7 +68,18 @@ def expand(plan, texts, warn):
                     result[kind].append(obj)
                     continue
                 ident = obj.pop("id", "")
+                aliases = obj.get("aliases", [])
+                aliases = (aliases if isinstance(aliases, list) else
+                           [s.strip() for s in str(aliases).split(delimiter) if s.strip()])
+                if ident:
+                    names = declared_names.setdefault(ident, [])
+                    names.extend(aliases)
+                    if obj.get("source"):
+                        names.extend([obj["source"],PurePosixPath(obj["source"]).name])
                 if not ident or not obj.get("source"):
+                    if ident:
+                        blocked.add(ident)
+                        entries.pop(ident, None)
                     warn("incomplete_registration", locator=loc, doc=ident)
                     continue
                 if ident in entries or ident in blocked:
@@ -85,15 +96,15 @@ def expand(plan, texts, warn):
                     doc["expected_sha256"] = str(obj["sha256"]).strip()
                 if obj.get("dest"):
                     doc["dest"] = obj["dest"]
-                aliases = obj.get("aliases", [])
-                doc["aliases"] = (aliases if isinstance(aliases, list) else
-                                  [s.strip() for s in str(aliases).split(delimiter) if s.strip()])
+                doc["aliases"] = aliases
                 for field, value in project(row, fields, warn, loc).items():
                     doc["metadata"][field] = {"value": value, "column": fields[field], "evidence": loc}
                 entries[ident] = doc
         except (TypeError, ValueError, IndexError, KeyError, csv.Error) as e:
             warn("table_error", source=path, role=kind, reason=str(e))
         if kind == "registry":
+            for ident in sorted(blocked):
+                entries[ident] = {"source":"", "withheld":True, "aliases":declared_names[ident]}
             for ident, override in plan.get("documents", {}).items():
                 if ident in blocked:
                     continue

@@ -62,8 +62,10 @@ def assign(doc, key, fact, warn):
         doc["provenance"][key] = {k: v for k, v in fact.items() if k != "value"}
 
 
-def references(docs):
+def references(docs, reserved=None):
     names = defaultdict(set)
+    for key, ids in (reserved or {}).items():
+        names[key].update(ids)
     for d in docs:
         for s in (d["id"], d["sha256"], d["source"], *d["aliases"]):
             names[norm(s)].add(d["id"])
@@ -86,6 +88,8 @@ def make_catalog(plan, files, texts, warn):
     for ident, spec in selected.items():
         if isinstance(spec, str):
             spec = {"source": spec}
+        if spec.get("withheld"):
+            continue
         registered = p = spec["source"]
         if forbidden(registered, plan.get("skip", [])):
             warn("forbidden_registration", doc=ident, source=registered,
@@ -146,11 +150,27 @@ def make_catalog(plan, files, texts, warn):
             fact["method"] = "registry" if "registry_row" in d and "column" in fact else "curated"
             assign(d, field, fact, warn)
     docs = list(by_id.values())
+    # A name is not unique just because a second registered item is unavailable.
+    # Retain collision blockers from the authorized register, not its missing bytes.
+    reserved = defaultdict(set)
+    for ident, spec in selected.items():
+        if ident in by_id:
+            continue
+        spec = {"source": spec} if isinstance(spec, str) else spec
+        for raw in (ident, spec["source"], filename(spec["source"]), spec.get("expected_sha256"),
+                    *as_list(spec.get("aliases", []))):
+            val = raw.get("value") if isinstance(raw, dict) else raw
+            if val:
+                reserved[norm(val)].add(ident)
     if not docs:
         warn("no_documents", action="check input permissions and plan")
-    for t in tables:
+    # All authorized alias sources must participate in disambiguation before
+    # assigning any metadata. Column declaration order must not decide identity.
+    passes = [{**t, "fields": {}} for t in tables if t.get("aliases")]
+    passes += [{**t, "aliases": []} for t in tables if t.get("fields") or not t.get("aliases")]
+    for t in passes:
         p, key = t["source"], t["key"]
-        names = references(docs)
+        names = references(docs, reserved)
         try:
             for loc, row in table_rows(texts[p], p, t.get("pointer", "")):
                 ids = names.get(norm(row[key]), set())
@@ -158,7 +178,17 @@ def make_catalog(plan, files, texts, warn):
                     warn("ambiguous_key" if ids else "unmatched_key", locator=loc,
                          value=row[key], candidates=sorted(ids), action="use unique id or full path")
                     continue
-                d = by_id[next(iter(ids))]
+                ident = next(iter(ids))
+                if ident not in by_id:
+                    # An alias register can precede a second table keyed by those aliases.
+                    for col in as_list(t.get("aliases", [])):
+                        for val in as_list(row.get(col, [])):
+                            for a in str(val or "").split(t.get("delimiter", "|")):
+                                if a.strip():
+                                    reserved[norm(a.strip())].add(ident)
+                    warn("unavailable_key", locator=loc, doc=ident, action="no fields assigned")
+                    continue
+                d = by_id[ident]
                 for k, col in t.get("fields", {}).items():
                     if col not in row:
                         warn("missing_column", locator=loc, column=col)
@@ -197,7 +227,9 @@ def make_catalog(plan, files, texts, warn):
         d["missing"] = [x for x in plan.get("required", []) if x not in d["metadata"]]
         if d["missing"]:
             warn("missing_metadata", doc=d["id"], fields=d["missing"], action="seek evidence; leave unknown")
-    ambiguous = {key: sorted(ids) for key, ids in references(docs).items() if len(ids) > 1}
+    ambiguous = {key: sorted(ids) for key, ids in references(docs, reserved).items() if len(ids) > 1}
+    for d in docs:
+        d["ambiguous_aliases"] = {a: ambiguous[norm(a)] for a in d["aliases"] if norm(a) in ambiguous}
     return docs, ambiguous
 
 
@@ -234,8 +266,10 @@ def relations(plan, files, texts, docs, ambiguous, warn):
                 duplicate.add(v["id"])
                 events.pop(v["id"], None)
                 raise ValueError("duplicate event ID; withheld all rows with this ID")
-            if v["doc"] not in by_id:
+            if v["doc"] not in by_id and v["doc"] not in plan.get("documents", {}):
                 raise ValueError("unknown document ID")
+            for field in ("checked", "comparison", "gap_before", "gap_after"):
+                v.pop(field, None)
             v["checked"] = resolve_evidence(v["evidence"], files, texts, v.get("quote"))
             events[v["id"]] = v
         except (KeyError, TypeError, ValueError, IndexError) as e:
@@ -254,6 +288,23 @@ def relations(plan, files, texts, docs, ambiguous, warn):
             head = events[head].get("previous")
     for key in rejected:
         del events[key]
+    declared_tips = sorted(set(events) - {v.get("previous") for v in events.values()})
+    # Validate the declared graph first. Project only byte-backed events into
+    # the search index. Never join across a missing or inaccessible item.
+    absent = {key:v for key,v in events.items() if v["doc"] not in by_id}
+    gaps = []
+    for key,v in absent.items():
+        gaps.append({k:v[k] for k in ("id","doc","previous","evidence","checked") if k in v})
+        warn("version_unavailable", event=key, doc=v["doc"],
+             action="registry evidence only; no file comparison or inferred edge")
+        prior = v.get("previous")
+        if prior and prior not in absent:
+            events[prior].setdefault("gap_after", []).append(key)
+    for key in absent:
+        del events[key]
+    for v in events.values():
+        if v.get("previous") in absent:
+            v["gap_before"] = v.pop("previous")
     children = defaultdict(list)
     for v in events.values():
         prior = v.get("previous")
@@ -277,7 +328,9 @@ def relations(plan, files, texts, docs, ambiguous, warn):
                 pairs.append({"a": a["id"], "b": b["id"], "basis": "normalized stem; order by mtime only",
                               "comparison": compare(a, b, texts)})
     return {"byte_identical_sources": duplicates, "name_collisions": collisions,
+            "unavailable_events": gaps,
             "ambiguous_identifiers": ambiguous, "versions": list(events.values()),
             "branch_points": {k: vv for k, vv in children.items() if len(vv) > 1},
-            "chain_tips_not_necessarily_current": sorted(set(events) - set(children)),
+            "chain_tips_not_necessarily_current": declared_tips,
+            "available_fragment_ends": sorted(set(events) - set(children)),
             "review_only": pairs}

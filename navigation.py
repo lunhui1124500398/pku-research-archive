@@ -10,13 +10,43 @@ def relative(path, prefix):
         return None
 
 
+def reconcile(plan, docs, issues, recovery):
+    """One row per declared ID, even if no bytes were admitted for it."""
+    present = {d["id"]: d for d in docs}
+    declared = plan.get("documents") or {}
+    rows = []
+    for ident in dict.fromkeys([*declared, *present]):
+        d = present.get(ident)
+        original = declared.get(ident, {})
+        if isinstance(original, str):
+            original = {"source": original}
+        blockers = [i["kind"] for i in issues if i.get("doc")==ident]
+        registered = original.get("source")
+        if not d:
+            state = "restricted" if "forbidden_registration" in blockers else "unavailable"
+            rows.append(dict(id=ident, registered=registered, status=state, source=None, target=None,
+                             sha256=None, issues=blockers, restored=[]))
+            continue
+        recovered = [r["target"] for r in recovery if r["kind"]=="requested_restore"
+                     and r.get("verified") and r.get("doc")==ident]
+        state = "copy_failed" if not d["target"] else (
+                "archived_from_copy" if d["source"]!=d["registered"] else "archived")
+        rows.append(dict(id=ident, registered=d["registered"], status=state,
+                         source=d["source"], target=d["target"], sha256=d["sha256"],
+                         issues=blockers, restored=recovered, missing=d["missing"],
+                         aliases=d["aliases"], ambiguous_aliases=d["ambiguous_aliases"],
+                         metadata=d["metadata"], events=d["event_ids"],
+                         predecessors=d["predecessors"], successors=d["successors"]))
+    return rows
+
+
 def neighbors(doc, events):
     before = sorted({e["previous_doc"] for e in events if e["previous_doc"] and e["previous_doc"] != doc})
     after = sorted({k for e in events for k in e["next_docs"] if k != doc})
     return {"event_ids": [e["id"] for e in events],
             "predecessors": before, "successors": after,
-            "predecessor": before[0] if len(before) == 1 else None,
-            "successor": after[0] if len(after) == 1 else None}
+            "predecessor": before[0] if len(before) == 1 and not any(e.get("gap_before") for e in events) else None,
+            "successor": after[0] if len(after) == 1 and not any(e.get("gap_after") for e in events) else None}
 
 
 def attach(docs, events, prefix=""):

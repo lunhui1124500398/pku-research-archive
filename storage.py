@@ -18,7 +18,7 @@ from sources import link, norm, sha
 RESERVED = {"result.json", "manifest.jsonl", "catalog.csv", "documents.json", "changes.jsonl",
             "relations.json", "recovery.json", "issues.json", "searches.json", "index.sqlite",
             "seal.json", "verification.json", "settings.json", "tree.txt", "contract_check.json",
-            "aliases.json", "versions.json", "quarantine", "library.zip"}
+            "aliases.json", "versions.json", "coverage.json", "quarantine", "library.zip"}
 
 
 def safe(root, name, native=False):

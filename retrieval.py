@@ -58,11 +58,14 @@ def build(db, docs, texts, versions):
         CREATE INDEX by_doc ON passages(doc, field);
         CREATE INDEX exact ON passages(normalized);
         CREATE TABLE versions(id TEXT PRIMARY KEY, doc TEXT, data TEXT);
+        CREATE TABLE ambiguous_aliases(doc TEXT, name TEXT, candidates TEXT);
         """)
         for d in docs:
             con.execute("INSERT INTO documents VALUES (?,?,?,?,?,?)",
                         (d["id"], d["source"], d.get("target"), d["sha256"],
                          compact(d["metadata"]), compact(d["aliases"])))
+            con.executemany("INSERT INTO ambiguous_aliases VALUES (?,?,?)",
+                            ((d["id"], a, compact(ids)) for a, ids in d.get("ambiguous_aliases", {}).items()))
             con.executemany("INSERT INTO passages(doc,field,locator,quote,normalized) VALUES (?,?,?,?,?)",
                             ((d["id"], field, loc, q, norm(q)) for field, loc, q
                              in passages(d, texts.get(d["source"], ""), versions) if q.strip()))
@@ -89,7 +92,10 @@ def signature(db):
         if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("SQLite integrity_check failed")
         counts = {}
-        for t in ("documents", "passages", "versions"):
+        tables = ["documents", "passages", "versions"]
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ambiguous_aliases'").fetchone():
+            tables.append("ambiguous_aliases")
+        for t in tables:
             n = 0
             for row in con.execute(f"SELECT * FROM {t} ORDER BY 1"):
                 dig.update((compact(row) + "\n").encode())
@@ -130,6 +136,10 @@ def search(db, query):
     evidence = defaultdict(list)
     with closing(connect(db)) as con:
         docs = {}
+        ambiguities = defaultdict(dict)
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ambiguous_aliases'").fetchone():
+            for did, alias, candidates in con.execute("SELECT * FROM ambiguous_aliases"):
+                ambiguities[did][alias] = json.loads(candidates)
         events = defaultdict(list)
         for did, record in con.execute("SELECT doc,data FROM versions ORDER BY rowid"):
             events[did].append(json.loads(record))
@@ -183,9 +193,12 @@ def search(db, query):
         ranked.append({"doc": did, "source": src, "target": dest, "title": title,
                        "matched_terms": found, "score": sum(h["weight"] for h in best[:4]),
                        "evidence": best[:4], "filter_evidence": evidence[did]})
+        if ambiguities[did]:
+            ranked[-1]["ambiguous_aliases"] = ambiguities[did]
         if navigation_enabled:
             ranked[-1].update(neighbors(did, events[did]))
-            keys = ("id", "doc", "kind", "evidence", "previous", "previous_doc", "next_events", "next_docs")
+            keys = ("id", "doc", "kind", "evidence", "previous", "previous_doc", "next_events", "next_docs",
+                    "gap_before", "gap_after")
             ranked[-1]["events"] = [{k: e.get(k) for k in keys} for e in events[did]
                                     if "event" not in filters or norm(e["id"]) == norm(filters["event"])]
     ranked.sort(key=lambda h: (-len(h["matched_terms"]), -h["score"], h["doc"]))
