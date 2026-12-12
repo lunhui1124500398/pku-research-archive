@@ -1,5 +1,11 @@
 # 可复核的科研资料库修复工具　1.4
 
+## 完整版本与复现
+
+[v1 · 基础归档与索引回放](https://github.com/lunhui1124500398/pku-research-archive/tree/1a0bb8aba4f4d76fd5f7143862fa9483fb7ca5b9)　｜　[v2 · 表格映射与版本导航](https://github.com/lunhui1124500398/pku-research-archive/tree/69d5db98c159c4020474eec50d5d4f1819abd5df)　｜　[v3 · 断口和歧义核验](https://github.com/lunhui1124500398/pku-research-archive/tree/5f27c13cecbd8c69587980083f80c2c60cffbcae)　｜　[v4 · 逐字节对照与离线阅读页](https://github.com/lunhui1124500398/pku-research-archive/tree/2c57e076e0f4bce41bcff9386d5322e6e87075c4)
+
+每个链接指向当时完整的代码和说明。复跑时在同一版本的目录里执行 python selftest.py，用独立的工作目录和输出目录。旧版用于复查历史结果，日常使用建议选最新版。
+
 适用于手头已有一批本地文件，需要把原件、散落副本、历史登记、问答依据和可检索目录交接给下一位维护者的场景。实际操作都在输出副本上完成。对接账户、原位重命名、解锁受限材料、判定学术版本权威性和自动生成科研结论不在其能力范围内。
 
 ## 打开一份交接记录
