@@ -1,5 +1,6 @@
 """Read-only discovery, bounded text extraction, and source locators."""
 import csv
+from paper_identity import header, identify
 import hashlib
 import io
 import json
@@ -179,7 +180,12 @@ KEYS = {name: key for key, names in LABELS.items() for name in names}
 
 def candidates(text, path):
     out = {}
-    for i, line in enumerate(io.StringIO(text), 1):
+    identity = identify(text)
+    if identity.get("status") == "unique_label":
+        doi, loc = next(iter(identity["labels"].items()))
+        out["doi"] = {"value": doi, "evidence": f"{path}#L{loc['line']}", "quote": loc["quote"],
+                      "method": "header DOI label"}
+    for i, line in enumerate(io.StringIO(header(text)), 1):
         if i > 80:
             break
         line = line.strip()
@@ -187,6 +193,8 @@ def candidates(text, path):
             continue
         m = re.match(r'''^[-*| >"']*([^:=|：]{1,30}?)["'* ]*(?::|：|=|\||  - )\s*[* ]*(.+?)\s*$''', line)
         key = KEYS.get(norm(m[1])) if m else None
+        if key == "doi":
+            continue
         if key:
             val = m[2].strip(' ,"{}|')
             method = "label"

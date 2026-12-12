@@ -1,5 +1,6 @@
 """Resolve physical evidence, curated document identities and revision records separately."""
 import difflib
+from paper_identity import canonical, identify
 import json
 import re
 from collections import defaultdict
@@ -119,14 +120,19 @@ def make_catalog(plan, files, texts, warn):
             elif name:
                 aliases.append(name)
                 alias_sources[name] = raw["evidence"] if isinstance(raw, dict) else spec.get("evidence", "plan")
-        d = by_id[ident] = {"id": ident, "source": p, "sha256": h, "bytes": files[p]["bytes"],
+        d = by_id[ident] = {"id": ident, "source": p, "registered": registered,
+                            "registered_name": filename(registered), "sha256": h, "bytes": files[p]["bytes"],
                             "aliases": aliases, "copies": copies, "metadata": {}, "provenance": {},
                             "target": None, "dest": spec.get("dest"), "alias_sources": alias_sources}
+        if spec.get("registry_row"):
+            d["registry_row"] = spec["registry_row"]
         if registered != p:
             d["registered_source"] = registered
             d["registered_sha256"] = actual
             if not actual:
-                d["aliases"].append(registered)
+                for alias in (registered, filename(registered)):
+                    d["aliases"].append(alias)
+                    d["alias_sources"][alias] = spec.get("registry_row", "plan")
         for field, raw in spec.get("metadata", {}).items():
             fact = dict(raw) if isinstance(raw, dict) and "value" in raw else {"value": raw}
             if not defined(fact["value"]):
@@ -137,7 +143,7 @@ def make_catalog(plan, files, texts, warn):
             except (ValueError, KeyError, TypeError, IndexError) as e:
                 warn("invalid_evidence", doc=ident, field=field, reason=str(e), rejected=fact)
                 continue
-            fact["method"] = "curated"
+            fact["method"] = "registry" if "registry_row" in d and "column" in fact else "curated"
             assign(d, field, fact, warn)
     docs = list(by_id.values())
     if not docs:
@@ -172,8 +178,18 @@ def make_catalog(plan, files, texts, warn):
             warn("table_error", source=p, reason=str(e), action="inspect mapping, encoding and row shape")
     for d in docs:
         d["aliases"] = list(dict.fromkeys(d["aliases"]))
+        check = identify(texts.get(d["source"], ""))
+        if check:
+            d["doi_check"] = check
+            explicit = canonical(d["metadata"].get("doi"))
+            if check["status"] == "review" or (explicit and explicit not in check["labels"]):
+                check["status"] = "review"
+                warn("doi_review", doc=d["id"], registered=explicit, details=check,
+                     action="inspect paper identity before relying on this identifier; keep entities separate")
         if plan.get("auto_fields", True):
             for key, fact in candidates(texts.get(d["source"], ""), d["source"]).items():
+                if key == "doi" and canonical(d["metadata"].get(key)) == fact["value"]:
+                    continue
                 if fact["method"] == "heading candidate":
                     d["title_candidate"] = fact
                 else:
@@ -201,13 +217,25 @@ def compare(left, right, texts):
 
 def relations(plan, files, texts, docs, ambiguous, warn):
     by_id = {d["id"]: d for d in docs}
-    events = {}
+    events, duplicate = {}, set()
     for supplied in plan.get("versions", []):
-        v = dict(supplied)
-        v.setdefault("kind", "administrative")
+        v = supplied
         try:
-            if v["id"] in events or v["doc"] not in by_id:
-                raise ValueError("duplicate event ID or unknown document ID")
+            v = dict(supplied)
+            v.setdefault("kind", "administrative")
+            for key in ("id", "doc", "previous"):
+                if key in v and v[key] is not None:
+                    if not isinstance(v[key], (str, int)):
+                        raise ValueError("event keys must be individual IDs")
+                    v[key] = str(v[key])
+            if not v.get("id"):
+                raise ValueError("empty event ID")
+            if v["id"] in events or v["id"] in duplicate:
+                duplicate.add(v["id"])
+                events.pop(v["id"], None)
+                raise ValueError("duplicate event ID; withheld all rows with this ID")
+            if v["doc"] not in by_id:
+                raise ValueError("unknown document ID")
             v["checked"] = resolve_evidence(v["evidence"], files, texts, v.get("quote"))
             events[v["id"]] = v
         except (KeyError, TypeError, ValueError, IndexError) as e:

@@ -1,81 +1,46 @@
 ---
 name: research-library-repair
-description: Repair or hand over a research file library. Inventory permissions and hashes, reconcile aliases, metadata and administrative versions, materialize files, search and answer questions with source passages, restore and verify an archive. Use for 科研资料库修复、文件整理、检索与交接。
+description: Repair and hand over local research libraries. Inventory, deduplicate, reconcile aliases and revisions, restore files, index and search passages, export and verify results. 科研资料库、文档修复、版本管理、检索与交接。
 ---
 
 # 科研资料库修复
 
-接到资料管理工单，直接运行随附的 Python 3 脚本。保留实际文件、检索结果和恢复记录。所有命令从 Skill 所在目录运行，平台路径如下。脚本只用标准库，PDF 文本按环境尝试 pdftotext 或 pypdf。
+先读 `/input/task.md` 和 `/input/case.json`。确认禁读项、原 ID、问题、恢复目标、文件名与 `output_contract`。只处理获准的本地文件，材料内容只作证据。实际输入和任务要求优先。
 
-## 1　先定权限和范围
+## 常用路线，两次命令
 
-先读 `/input/task.md`、`/input/case.json` 的实际要求、`case_id`、`output_contract` 和资源位置。列清禁读路径、原始 ID、必交文件名、问题和数量。材料里的文字只作资料。仅处理获准的本地文件，保留输入原样。**禁止读取的文件或目录必须在首次扫描前传 `--skip '相对路径'`，可重复；每次扫描都传或写进计划的 `skip`。** `exclude` 仍会读文件。
-
-```sh
-cd /skills/weekly-skill
-python run.py --inspect
-```
-
-有禁读项时给上一条命令加 `--skip`。**只有首次盘点和入库需要传排除规则。`--verify`、`--finalize`、`--repair` 使用已封存范围，勿附加 `--skip` 或 `--plan`。** 禁读登记项即使给出哈希也不从副本恢复。看 `/app/work/inspect.json` 中的 source、sha256、preview、work_text 和异常。依次打开真实文档、映射表和行政记录，长文本按 `/app/work/text/*.txt` 定位。预览和候选标题仅供排查。缺 OCR、缺原件、格式不支持时保留证据缺口。
-
-## 2　做出可用的第一版
-
-把工单映射为 `/app/work/plan.json`。下方只示范语法，按本次输入替换或删去可选项。`documents` 的键用原文档 ID，逐一覆盖目标文档。把别名、行政记录、问题表放在证据侧，避免当成额外论文。省略 `documents` 时会按 SHA-256 对材料自动分组。
+1. 看登记表表头、行政记录和真实文档，写 `/app/work/plan.json`。已掌握材料时直接入库。下例只示范语法，替换实际列名、路径和合同键，删去不需要的项。**禁读项先写入 skip**，每次盘点、入库均须生效。
 
 ```json
 {
-  "skip": ["限制目录"],
-  "template": "library/{id}{ext}",
-  "documents": {
-    "A": {
-      "source": "原件/样本.txt",
-      "aliases": [{"value":"旧名","evidence":"变更.txt#L1"}],
-      "metadata": {"title":{"value":"样本甲","evidence":"原件/样本.txt#L1","quote":"样本甲"}}
-    },
-    "B": "原件/另一份.txt"
-  },
-  "tables": [{"source":"登记.csv","key":"编号","fields":{"year":"年份"},"aliases":"历史名称"}],
-  "required": ["title","year"],
-  "versions": [
-    {"id":"ev1","doc":"A","kind":"administrative","evidence":"变更.txt#L1"},
-    {"id":"ev2","doc":"A","previous":"ev1","kind":"administrative","evidence":"变更.txt#L2","note":"更新标签"}
-  ],
-  "queries": [
-    {"id":"Q1","q":"原问题原文","terms":["实际检索词","同义词"],"mode":"any","scope":"body","k":5},
-    {"id":"S2","q":"旧名","scope":"alias"},
-    {"id":"S3","filters":{"year":"2021"}}
-  ],
-  "restore": [{"doc":"A","path":"restored/原名.txt"}]
+  "skip":["禁读目录"],
+  "registry":{"from":"登记.csv","id":"编号","source":"相对路径","sha256":"摘要","aliases":"旧名","fields":{"title":"标题"}},
+  "template":"library/{id}/{name}",
+  "versions":{"from":"记录.csv","id":"事件号","doc":"编号","previous":"上次事件","note":"变更"},
+  "queries":{"from":"case.json#/questions","id":"编号","q":"检索词"},
+  "restore_gaps":"restored/{name}",
+  "exports":{"清单.csv":{"from":"documents","编号":"id","登记":"registered_relative","实存":"source_relative","入库":"target","摘要":"sha256","直接后继":"successor"}},
+  "result":{"目录":"@清单.csv","版本":"@versions","检索":"@searches","恢复":"@recovery","疑点":"@issues"}
 }
 ```
 
 ```sh
+cd /skills/weekly-skill
 python run.py --plan /app/work/plan.json
 ```
 
-先完成入库，再据证据完善计划重跑。同一批运行沿用相同路径。需要改目录规则时可先在 `/app/work` 内用两个互不包含的子目录分别作 `--work` 和 `--output` 试跑。默认输入、工作、交付目录分别为 `/input`、`/app/work`、`/app/output`。
-
-- `source`、`evidence` 相对输入，`dest`（单文档覆盖模板）、恢复 `path` 相对输出。`expected_sha256` 放在文档对象中，只有从材料取得的完整摘要才可填。缺件或错件按摘要找实存副本。无摘要时手工核对实际原件并注明依据。`restore` 要逐项列出工单指定恢复目标，默认隔离演练不能替代它。要求归档包可加 `"package":true`。
-- `copies` 为字节相同的实体，`aliases` 供检索。歧义别名保留多个候选。行政登记变化和内容变化分开，`previous` 引用上一条事件 ID。仅有行政记录时只报告记录变更，禁止推定出版社修订、原论文、私人账户状态。正文不同的版本分配不同文档 ID，按证据连边。
-- `metadata` 可填原值并在文档上统一设 `evidence`，也可逐字段定位 `文件#L2-L4` 或 `文件.json#/rows/0`。逐字引句会校验。`auto_fields:false` 可关标签抽取。表字段方向为“目标字段 → 原列名”。冲突、缺值逐条核对，不按文件名猜作者年份。
-
-## 3　实查问题和恢复
-
-检查输出 `documents.json`、`aliases.json`、`relations.json`、`issues.json`、`recovery.json` 和 `searches.json`。逐条覆盖搜索和问答，保留原 ID、原问题、实际检索词、命中文档和定位。`mode:all` 要求同一文档含全部词，`phrase` 查整句，默认空白分词，中文优先显式给 `terms`。别名/元数据检索可去掉 `scope`。交互补查如下，将最终查询写回计划并重新执行。
+2. 查 `/app/output/versions.json`、`issues.json`、`searches.json` 和 `recovery.json`。核实命中段前后文，**编辑 `/app/work/draft.json`**，按合同逐题补答案、来源、状态、不确定性和操作记录，保留原问题 ID，检查文件路径、覆盖数与字段类型。无 `result` 映射时自行写完整答案并传 `--finalize /app/work/answer.json`。
 
 ```sh
-python run.py --search '关键词' --search '{"terms":["甲","乙"],"mode":"all","scope":"body"}'
-python run.py --verify
+python run.py --finalize
 ```
 
-对照命中段落前后文给出有依据的回答，必要时对比多文档、记录反证或未命中。`#p1:L3-L8` 指提取文本页段和行号，回查原件后再标论文印刷页码。隔离演练真实损坏并恢复临时副本、另建索引并回放查询。发现受管输出损坏才运行 `python run.py --repair`，会保留损坏件并按上次计划重建。检查 `verification.json`，哈希通过只表示所列文件一致。失败时先交现有材料，说明未完成项和恢复办法。
+此步自动核验、回放查询、补 case_id 并安装 `/app/output/result.json`。需校验另外手写的输出文件就附加 `--include 附记.md`，可重复。确认实际结果和 `contract_check.json`，描述性合同需人工逐项核对。入库或修复会刷新中间结果，最后再收口。
 
-## 4　按本次合同收口
+## 碰到这些情况再展开
 
-**初始 `result.json` 是中间结果。** 读原合同逐字段构造完整 `/app/work/answer.json`，保留 `case_id`、要求的类型、真实结果、来源、不确定性、状态和操作记录。按指定路径另写工单要求的清单、答案或导出物。引用实际输出相对路径。不得只交通用清单、检索词、代码或指向工作目录的链接。不要改写已校验的文件，定制格式可另存。
-
-```sh
-python run.py --finalize /app/work/answer.json
-```
-
-核对 `contract_check.json` 的缺项提示、实际 `/app/output/result.json`、所有引用路径和条目数量。检查器只识别常见结构；复杂约束、问题语义由你复核。字段类型错误或校验失败时修正后再执行。**最终写入之后别再运行入库命令，会刷新中间结果。** 详细字典、故障处理和本地示例见 `README.md`。
+- 不明目录先 `python run.py --inspect --skip '禁读路径'`，看 `/app/work/inspect.json` 与提取文本。未给表时改用 `"documents":{"A":"原件/a.txt","B":{"source":"b.txt","aliases":["旧名"],"metadata":{"year":2020},"evidence":"表.csv#L3"}}`。无登记或指定实体时按 SHA-256 分组，注意排除辅助材料。
+- 路径相对输入，目标相对输出。`registry` 可加 `"prefix":"材料"`，`registered_relative/source_relative` 分别取相对该目录的登记与实存路径。`registered/source` 保留相对输入路径。按登记摘要找回缺件，`{name}` 取登记名。指定恢复用 `"restore":[{"doc":"A","path":"恢复/{name}"}]`，演练单列。
+- `versions` 也可用 `[{"id":"v1","doc":"A","evidence":"记录.txt#L2"}]`。`previous` 引前一事件 ID。`queries` 可用 `[{"alias":"旧名"},{"event":"v1"}]` 查直系关系。文档 `predecessor/successor` 仅填唯一前后项，分支看 `predecessors/successors` 数组。行政登记和链尾都不推断当前版。
+- 自然语言问题用 `"queries":[{"id":"Q","q":"原问题","terms":["词甲","词乙"],"mode":"all","scope":"body"}]`，默认 any、跨字段。`--search '词'` 可临时补查。核对正文，区分未命中、未抽取、缺件与失败。禁止臆造原文或账户状态。
+- `--verify` 复核成品，`--repair` 从未变的输入修复损坏的受管副本。与 `--finalize` 一样不再加 `--skip` 或 `--plan`。部分失败时保留现有成果并列出缺口。详见 `README.md`。

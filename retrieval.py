@@ -5,6 +5,7 @@ import sqlite3
 from collections import defaultdict
 from contextlib import closing
 
+from navigation import neighbors
 from sources import norm
 
 
@@ -22,7 +23,10 @@ def passages(doc, text, versions):
             value if isinstance(value, str) else compact(value))
     for ev in versions:
         if ev.get("doc") == doc["id"]:
-            yield "version", ev["evidence"], compact(ev)
+            yield "event", ev["evidence"], ev["id"]
+            # Derived neighbor IDs belong to navigation, not to the event's own searchable text.
+            yield "version", ev["evidence"], compact({k: ev[k] for k in
+                  ("kind", "note", "date", "quote", "status", "label") if k in ev})
     # Preserve exact excerpts. Limit long lines and overlap windows for minified input.
     page = 1
     begin = 1
@@ -105,7 +109,12 @@ def excerpt(s, terms):
 def search(db, query):
     obj = {"q": query} if isinstance(query, str) else query
     q = obj.get("q", "")
-    filters = obj.get("filters", {})
+    filters = dict(obj.get("filters", {}))
+    for key, field in (("alias", "aliases"), ("event", "event")):
+        if key in obj:
+            if field in filters and filters[field] != obj[key]:
+                raise ValueError("conflicting exact filter: " + key)
+            filters[field] = obj[key]
     k = min(1000, max(1, int(obj.get("k", 5))))
     mode = obj.get("mode", "any")
     if mode not in ("all", "any", "phrase"):
@@ -121,9 +130,14 @@ def search(db, query):
     evidence = defaultdict(list)
     with closing(connect(db)) as con:
         docs = {}
+        events = defaultdict(list)
+        for did, record in con.execute("SELECT doc,data FROM versions ORDER BY rowid"):
+            events[did].append(json.loads(record))
+        navigation_enabled = any("next_events" in e for group in events.values() for e in group)
         for ident, src, target, h, md, aliases in con.execute("SELECT * FROM documents"):
             meta = json.loads(md)
-            lookup = {**meta, "id": ident, "source": src, "sha256": h, "aliases": json.loads(aliases)}
+            lookup = {**meta, "id": ident, "source": src, "sha256": h, "aliases": json.loads(aliases),
+                      "event": [e["id"] for e in events[ident]]}
             if all(f in lookup and norm(val) in [norm(x) for x in (
                     lookup[f] if isinstance(lookup[f], list) else [lookup[f]])] for f, val in filters.items()):
                 docs[ident] = (src, target, meta.get("title"))
@@ -131,10 +145,11 @@ def search(db, query):
                     if key == "sha256":
                         evidence[ident].append({"field": key, "locator": src, "value": h})
                         continue
-                    field = "alias" if key in ("id", "source", "aliases") else "meta." + key
+                    field = "event" if key == "event" else (
+                        "alias" if key in ("id", "source", "aliases") else "meta." + key)
                     for loc, quote in con.execute(
                             "SELECT locator,quote FROM passages WHERE doc=? AND field=?", (ident, field)):
-                        if field != "alias" or norm(quote) == norm(value):
+                        if field not in ("alias", "event") or norm(quote) == norm(value):
                             evidence[ident].append({"field": key, "locator": loc, "value": quote})
                             break
         trigram = con.execute("SELECT 1 FROM sqlite_master WHERE name='trigrams'").fetchone()
@@ -145,9 +160,12 @@ def search(db, query):
                 sql += " AND pid IN (SELECT rowid FROM trigrams WHERE trigrams MATCH ?)"
                 params.append('"' + t.replace('"', '""') + '"')
             for pid, did, field, loc, quote, normalized in con.execute(sql, params):
-                if did not in docs or (scope and not (field == scope or field.startswith(scope + "."))):
+                if did not in docs or (scope and not (field == scope or field.startswith(scope + ".")
+                                                       or (scope == "version" and field == "event"))):
                     continue
-                w = 12 if field == "alias" and t == normalized else (
+                if field == "event" and t != normalized:
+                    continue
+                w = 12 if field in ("alias", "event") and t == normalized else (
                     6 if field == "meta.title" else 4 if field.startswith("meta.") else
                     3 if field == "body" else 2)
                 hit = hits[did].setdefault(pid, {"field": field, "locator": loc, "quote": quote,
@@ -165,6 +183,11 @@ def search(db, query):
         ranked.append({"doc": did, "source": src, "target": dest, "title": title,
                        "matched_terms": found, "score": sum(h["weight"] for h in best[:4]),
                        "evidence": best[:4], "filter_evidence": evidence[did]})
+        if navigation_enabled:
+            ranked[-1].update(neighbors(did, events[did]))
+            keys = ("id", "doc", "kind", "evidence", "previous", "previous_doc", "next_events", "next_docs")
+            ranked[-1]["events"] = [{k: e.get(k) for k in keys} for e in events[did]
+                                    if "event" not in filters or norm(e["id"]) == norm(filters["event"])]
     ranked.sort(key=lambda h: (-len(h["matched_terms"]), -h["score"], h["doc"]))
     return {"query": obj, "terms": terms, "status": "matched" if ranked else "no_match",
             "total": len(ranked), "hits": ranked[:k]}

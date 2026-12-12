@@ -10,7 +10,9 @@ import tempfile
 import traceback
 import zipfile
 
+import bridge
 import contract
+import navigation
 from catalog import make_catalog, relations
 from retrieval import build, search, signature
 from sources import candidates, extract, inventory, norm, sha
@@ -26,8 +28,38 @@ def timestamp():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
-def scan(root, work, plan, warn):
-    rows = inventory(root, plan.get("skip", []))
+def preflight(rows, previous, out):
+    """Before writing anything in the batch, compare the current input to both retained records."""
+    changes = []
+    before = previous["sources"]
+    try:
+        path = safe(out, "manifest.jsonl")
+        actual, expected = sha(path), previous["artifacts"]["manifest.jsonl"]
+        if actual != expected:
+            changes.append({"change": "manifest_modified", "path": "manifest.jsonl",
+                            "expected": expected, "actual": actual})
+        else:
+            with path.open(encoding="utf-8") as f:
+                recorded = [json.loads(line) for line in f if line.strip()]
+            original = {r["source"]: r["sha256"] for r in recorded if
+                        r.get("state") == "ok" and r.get("type") == "file"}
+            if original != before:
+                changes.append({"change": "manifest_disagrees_with_seal", "path": "manifest.jsonl"})
+    except (ValueError, OSError, KeyError) as e:
+        changes.append({"change": "manifest_unavailable", "path": "manifest.jsonl", "reason": str(e)})
+    current = {r["source"]: r for r in rows}
+    now = {p: r["sha256"] for p, r in current.items() if r["state"] == "ok" and r["type"] == "file"}
+    for p in sorted(set(before) | set(now)):
+        if before.get(p) == now.get(p):
+            continue
+        kind = "added" if p not in before else "missing" if p not in current else (
+            "unavailable" if p not in now else "changed")
+        changes.append({"change": kind, "path": p, "expected": before.get(p), "actual": now.get(p),
+                        "reason": current.get(p, {}).get("reason")})
+    return changes
+
+
+def scan(root, work, plan, warn, rows):
     files = {}
     texts = {}
     saved = {}
@@ -114,22 +146,32 @@ def produce(args, root, work, out, plan):
     def warn(kind, **fields):
         issues.append({"kind": kind, **fields})
 
-    rows, files, texts, case = scan(root, work, plan, warn)
+    previous = read(safe(out, "seal.json")) if not args.inspect and (out / "seal.json").exists() else {}
+    rows = inventory(root, plan.get("skip", []))
+    if previous:
+        changes_found = preflight(rows, previous, out)
+        if changes_found:
+            notice = {"ok": False, "status": "blocked", "case_id": previous.get("case_id"),
+                      "operation": "repair" if args.repair else "rerun", "time_utc": started,
+                      "differences": changes_found,
+                      "action": "No output changed. Review differences and start a new work/output pair."}
+            write(safe(work, "preflight_failed.json"), notice)
+            show(notice)
+            return 2
+    rows, files, texts, case = scan(root, work, plan, warn, rows)
     case_id = case.get("case_id", plan.get("case_id"))
     if args.inspect:
         show({"case_id": case_id, "files": len(files), "issues": issues[:12],
               "inspect": str(work / "inspect.json"), "fields": contract.required(case.get("output_contract"))})
         return 0
     out.mkdir(parents=True, exist_ok=True)
-    previous = read(safe(out, "seal.json")) if (out / "seal.json").exists() else {}
     if previous and previous.get("case_id") != case_id:
         raise ValueError("different case_id: use a fresh output directory")
-    if args.repair and previous.get("sources") != {p: r["sha256"] for p, r in files.items()}:
-        raise ValueError("repair blocked: source set or bytes changed; review in a fresh work/output pair")
     write(out / "manifest.jsonl", jsonl(rows))
     write(out / "result.json", {"case_id": case_id, "status": "partial", "stage": "scanned",
                                 "source_inventory": "manifest.jsonl", "issues": issues})
     write(out / "settings.json", plan)
+    plan = bridge.expand(plan, texts, warn)
     docs, ambiguous = make_catalog(plan, files, texts, warn)
     rel = relations(plan, files, texts, docs, ambiguous, warn)
     saved, used = {}, {}
@@ -169,12 +211,17 @@ def produce(args, root, work, out, plan):
             mapping.setdefault(source, []).append({"doc": d["id"], "target": d["target"],
                                                     "role": "primary" if source == p else "exact_copy"})
     by_id = {d["id"]: d for d in docs}
-    for request in plan.get("restore", []):
+    requests = list(plan.get("restore", []))
+    if plan.get("restore_gaps"):
+        requests.extend({"doc": d["id"], "path": plan["restore_gaps"]}
+                        for d in docs if "registered_source" in d)
+    for request in requests:
         d = by_id.get(request["doc"])
         if not d or not d.get("target"):
             warn("restore_failed", request=request, action="check admitted document ID")
             continue
-        rec = admit(safe(out, d["target"]), request["path"], d, "restore")
+        target = destination(d, plan, request["path"])
+        rec = admit(safe(out, d["target"]), target, d, "restore")
         recovery.append({"kind": "requested_restore", "request": request, "verified": bool(rec), **rec})
     for r in rows:
         if r["source"] in files:
@@ -182,8 +229,11 @@ def produce(args, root, work, out, plan):
             r["role"] = "document" if r["documents"] else (
                 "control" if r["source"] in {"case.json", "task.md"} else "unselected_or_support")
     write(out / "manifest.jsonl", jsonl(rows))
+    navigation.attach(docs, rel["versions"], plan.get("registry", {}).get("prefix", ""))
     write(out / "documents.json", docs)
+    write(out / "versions.json", rel["versions"])
     aliases = [{"alias": a, "doc": d["id"], "source": d["source"], "target": d["target"],
+                "event_ids": d["event_ids"], "predecessors": d["predecessors"], "successors": d["successors"],
                 "evidence": d["alias_sources"].get(a, a if a in d["copies"] else d["source"]),
                 "ambiguous_ids": ambiguous.get(norm(a), [])} for d in docs for a in d["aliases"]]
     write(out / "aliases.json", aliases)
@@ -228,10 +278,17 @@ def produce(args, root, work, out, plan):
     stale = sorted(set(previous.get("managed", {})) - set(saved))
     if stale:
         warn("previous_paths", paths=stale, action="retained; rerun into empty output for clean delivery")
+    data = {"documents": docs, "aliases": aliases, "manifest": rows, "versions": rel["versions"],
+            "relations": rel, "changes": changes, "searches": searches, "issues": issues,
+            "recovery": recovery, "restored": [r for r in recovery if r["kind"] == "requested_restore"],
+            "index": sig, "case_id": case_id}
+    exports = bridge.export_rows(out, plan, data, warn, previous)
     write(out / "recovery.json", recovery)
     write(out / "issues.json", issues)
-    reports = ["manifest.jsonl", "documents.json", "relations.json", "aliases.json", "catalog.csv", "tree.txt",
-               "changes.jsonl", "searches.json", "index.sqlite", "recovery.json", "issues.json", "settings.json"]
+    reports = ["manifest.jsonl", "documents.json", "versions.json", "relations.json", "aliases.json",
+               "catalog.csv", "tree.txt",
+               "changes.jsonl", "searches.json", "index.sqlite", "recovery.json", "issues.json", "settings.json",
+               *exports]
     if plan.get("package"):
         with tempfile.TemporaryDirectory(dir=out) as tmp:
             bundle = Path(tmp) / "library.zip"
@@ -244,7 +301,8 @@ def produce(args, root, work, out, plan):
             os.replace(bundle, safe(out, "library.zip"))
         reports.append("library.zip")
     seal = {"case_id": case_id, "started_utc": started, "sealed_utc": timestamp(), "index": sig,
-            "engine": engine, "managed": saved, "sources": {s: r["sha256"] for s, r in files.items()},
+            "engine": engine, "managed": saved, "exports": exports,
+            "sources": {s: r["sha256"] for s, r in files.items()},
             "artifacts": {**saved, **{k: sha(out / k) for k in reports}}}
     write(out / "seal.json", seal)
     checked = verify(out, root, seal)
@@ -262,8 +320,20 @@ def produce(args, root, work, out, plan):
     if needs_contract:
         result["pending"] = "Agent must read work order, answer questions and apply original output_contract."
     write(out / "result.json", result)
-    write(out / "contract_check.json", contract.check(case, result))
-    show({"output": str(out), **result, "first_issues": issues[:5]})
+    answer = result
+    if "result" in plan:
+        answer = bridge.draft(plan["result"], dict(data, summary=result))
+        answer.setdefault("case_id", case_id)
+        write(safe(work, "draft.json"), answer)
+        seal["draft_ready"] = True
+        write(out / "seal.json", seal)
+    report = contract.check(case, answer)
+    write(out / "contract_check.json", report)
+    show({"output": str(out), "status": result["status"], "archived": result["archived"],
+          "versions": len(rel["versions"]), "queries": len(searches), "verified": checked["ok"],
+          "exports": exports, "draft": str(work / "draft.json") if "result" in plan else None,
+          "missing": report["missing_hints"], "schema_errors": report["schema_errors"],
+          "issues_count": len(issues), "first_issues": issues[:4]})
     return 0 if checked["ok"] and saved else 2
 
 
@@ -272,14 +342,18 @@ def main():
     for key, default in (("input", "/input"), ("work", "/app/work"), ("output", "/app/output")):
         ap.add_argument("--" + key, type=Path, default=Path(default))
     ap.add_argument("--plan", type=Path, help="JSON settings from work order")
+    ap.add_argument("--include", action="append", default=[], help="also seal a custom output path at finalize")
     ap.add_argument("--skip", action="append", default=[], help="forbidden relative path/glob, repeatable")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--inspect", action="store_true", help="scan into work only")
     mode.add_argument("--verify", action="store_true", help="independently re-hash sources and results")
     mode.add_argument("--search", action="append", help="plain text or JSON query; repeatable")
-    mode.add_argument("--finalize", type=Path, help="install agent's complete answer JSON, check fields")
+    mode.add_argument("--finalize", type=Path, nargs="?", const=True,
+                      help="install reviewed answer JSON (default: work/draft.json)")
     mode.add_argument("--repair", action="store_true", help="repair corrupt managed copies, keeping quarantine")
     args = ap.parse_args()
+    if args.include and not args.finalize:
+        raise ValueError("--include requires --finalize")
     root, work, out = [path.resolve() for path in (args.input, args.work, args.output)]
     if any(a.is_relative_to(b) or b.is_relative_to(a) for a, b in ((root, work), (root, out), (work, out))):
         raise ValueError("input, work and output must be disjoint directories")
@@ -291,19 +365,40 @@ def main():
         seal = read(safe(out, "seal.json"))
         if args.skip or args.plan:
             raise ValueError("verify/finalize use the sealed source set; rerun ingest to change exclusions")
-        checked = verify(out, root, seal)
-        write(out / "verification.json", checked)
+        checked = verify(out, root, seal, check_final=not args.finalize)
         if args.finalize:
-            case = read(root / "case.json") if "case.json" in seal["sources"] else {}
-            answer = read(args.finalize)
+            if not checked["ok"]:
+                write(out / "verification.json", checked)
+                show(checked)
+                return 2
+            case = read(safe(root, "case.json")) if "case.json" in seal["sources"] else {}
+            if args.finalize is True and not seal.get("draft_ready"):
+                raise ValueError("no result mapping in this batch; supply --finalize /path/to/answer.json")
+            answer = read(safe(work, "draft.json") if args.finalize is True else args.finalize)
             answer.setdefault("case_id", seal["case_id"])
             report = contract.check(case, answer)
-            write(out / "contract_check.json", report)
-            show({"verification": checked, "contract": report})
             if answer["case_id"] != seal["case_id"] or not checked["ok"] or report["schema_errors"]:
+                show({"verification": checked, "contract": report})
                 return 2
+            extra = {}
+            for name in args.include:
+                p = safe(out, name)
+                if p.relative_to(out).as_posix() in ("seal.json", "verification.json"):
+                    raise ValueError("cannot include a mutable verification record")
+                extra[name] = sha(p)
             write(out / "result.json", answer)
+            write(out / "contract_check.json", report)
+            seal["final"] = {**extra, "result.json": sha(out / "result.json"),
+                             "contract_check.json": sha(out / "contract_check.json")}
+            seal["finalized_utc"] = timestamp()
+            write(out / "seal.json", seal)
+            checked = verify(out, root, seal)
+            write(out / "verification.json", checked)
+            show({"verification": checked, "contract": report})
+            if not checked["ok"]:
+                return 2
             return 0
+        write(out / "verification.json", checked)
         show(checked)
         return 0 if checked["ok"] else 2
     if not root.is_dir():
@@ -315,7 +410,7 @@ def main():
             raise ValueError("repair requires unchanged sealed settings and takes no --plan or --skip")
         plan = read(settings)
     else:
-        plan = read(args.plan) if args.plan else {}
+        plan = json.load(sys.stdin) if str(args.plan) == "-" else read(args.plan) if args.plan else {}
     if args.skip:
         plan["skip"] = plan.get("skip", []) + args.skip
     return produce(args, root, work, out, plan)

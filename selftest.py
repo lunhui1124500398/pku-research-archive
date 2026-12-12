@@ -35,6 +35,7 @@ def test(base):
     put(root / d, "标题：样品甲\n作者：周某\n高温组呈琥珀色。附图已补。\n")
     put(root / "注册表.csv", "编号,批号,旧名\nA,071,旧甲|甲本\nB,072,旧乙\nC,073,修订稿\n")
     put(root / "登记.txt", "甲本首次登记\n仅更新标签，附件未变\n修订稿补充图示\n")
+    put(root / "名单.tsv", "键\t原址\t摘要\t批次\nA\t遗失的记录.txt\t" + digest(root / a) + "\t07\n")
     put(root / "禁止/内部.txt", "forbidden")
     put(root / "case.json", {"case_id": "demo", "output_contract": {
         "required": ["case_id", "answer"], "properties": {"answer": {"type": "string"}}}})
@@ -71,6 +72,12 @@ def test(base):
     rel = get(out / "relations.json")
     assert rel["versions"][1]["comparison"]["bytes_equal"]
     assert "附图" in rel["versions"][2]["comparison"]["diff_excerpt"]
+    assert get(out / "versions.json")[1]["next_docs"] == ["C"]
+    assert docs[0]["predecessor"] is None and docs[0]["successor"] == "C"
+    assert docs[2]["predecessor"] == "A" and not docs[2]["successors"]
+    nav = run("--search", '{"event":"r2"}', "--search", '{"alias":"旧甲"}')
+    assert nav[0]["total"] == 1 and nav[0]["hits"][0]["events"][0]["next_events"] == ["r3"]
+    assert nav[1]["hits"][0]["event_ids"] == ["r1", "r2"]
     assert [x["hits"][0]["doc"] if x["total"] else None
             for x in get(out / "searches.json")] == ["A", "B", "C", None]
     assert get(out / "recovery.json")[-1]["ok"] and digest(out / "restored/丢失.md") == digest(root / a)
@@ -98,13 +105,37 @@ def test(base):
     put(answer, {"answer": "自测示意"})
     run("--finalize", answer)
     assert get(out / "result.json") == {"case_id": "demo", "answer": "自测示意"}
+    # The same source batch, different work order. Keep the original example untouched.
+    work, out = base / "mapped-work", base / "mapped-output"
+    mapped = work / "plan.json"
+    put(mapped, {"skip": ["禁止"], "template": "files/{name}", "restore_gaps": "restore/{name}",
+                 "registry": {"from": "名单.tsv", "id": "键", "source": "原址", "sha256": "摘要",
+                              "fields": {"batch": "批次"}},
+                 "exports": {"handoff.json": {"from": "documents", "key": "id", "given": "registered",
+                                              "real": "source", "batch": "metadata.batch"}},
+                 "result": {"answer": "@documents.0.metadata.title", "rows": "@handoff.json"}})
+    run("--plan", mapped)
+    put(out / "notes.txt", "备注")
+    run("--finalize", "--include", "notes.txt")
+    assert run("--verify")["ok"]
+    doc = get(out / "result.json")["rows"][0]
+    assert doc["given"] == "遗失的记录.txt" and doc["real"] in (a, c) and doc["batch"] == "07"
+    assert digest(out / "files/遗失的记录.txt") == digest(out / "restore/遗失的记录.txt") == digest(root / a)
+    for file in ("handoff.json", "notes.txt", "result.json"):
+        path = out / file
+        old = path.read_bytes()
+        path.write_bytes(old + b" ")
+        assert any(x.get("path") == file for x in run("--verify", rc=2)["errors"])
+        path.write_bytes(old)
+    assert run("--verify")["ok"]
 
     def counts(predicted):
         return {"tp": len(predicted & gold), "fp": len(predicted - gold), "fn": len(gold - predicted)}
 
     return {"fixture": "synthetic, not platform cases", "primary_files": len(paths),
             "same_basename": counts(baseline), "sha256": counts(pairs), "catalog_documents": len(docs),
-            "query_checks": 4, "repair_verified": True, "idempotent": True, "contract_type_guard": True}
+            "query_checks": 4, "repair_verified": True, "idempotent": True, "contract_type_guard": True,
+            "registry_recovery": True, "final_mutations_detected": 3, "direct_navigation": True}
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# 可复核的科研资料库修复工具　1.0
+# 可复核的科研资料库修复工具　1.2
 
 适用于手头已有一批本地文件，需要把原件、散落副本、历史登记、问答依据和可检索目录交接给下一位维护者的场景。实际操作都在输出副本上完成。对接账户、原位重命名、解锁受限材料、判定学术版本权威性和自动生成科研结论不在其能力范围内。
 
@@ -29,6 +29,25 @@ python run.py --input demo/input --work demo/work2 --output demo/out2 --finalize
 
 `partial` 提醒执行 Agent 尚需满足原合同。第二条命令检查并安装合成示例的答案。不得将这个示例用作任务输入或答案。实际调用按 [SKILL.md](SKILL.md) 从工单构造自己的计划。
 
+## 已有登记表或指定导出格式
+
+`SKILL.md` 的两步例子适合有登记表的批次。`selftest.py --keep demo` 也会写出 `demo/mapped-work/plan.json`、`draft.json` 和 `demo/mapped-output/`，可对照缺件恢复和自定义字段。计划可用 `--plan 路径` 或 `--plan -` 从标准输入接收。脚本只读取已获准盘点的表。
+
+1. `registry.from` 指 CSV、TSV、JSONL 或 JSON 数组，嵌套数组可用 `文件.json#/数组键`。`id` 和 `source` 给对应原列名，选填 `sha256`、`aliases`、`dest` 和元数据 `fields`。`prefix` 可补统一相对目录，`delimiter` 控制旧名分隔符，默认竖线。重复登记 ID 全部扣留并报错。`documents` 可补个别记录。表外的伴随信息用 `tables`。
+2. `versions`、`queries`、`restore` 既接收数组，也接受 `{"from":"文件","目标键":"原列名"}`。原字段名一致时只写 `from`。版本行自动定位。`restore_gaps` 仅对哈希已匹配的登记缺口按模板写出。`registered` 总是登记路径，`source` 始终是实际取件处，`{name}`、`{stem}`、`{ext}` 取登记名，`{actual_name}` 取供件名。
+3. `exports` 把目标相对路径映射到数据集名或列映射。`{"交接.tsv":{"from":"documents","编号":"id","题名":"metadata.title"}}` 生成两列。支持 CSV、TSV、JSON 和 JSONL。缺列写空并记 `missing_mapping`。用于结果的导出行保留原数值和数组类型。生成文件纳入校验。已改动的旧导出需另选路径或换新输出目录。
+4. `result` 直接按合同组织对象。以 `@` 开头的字符串引用数据集或字段，`@@` 表示字面量 `@`。可用 `documents`、`manifest`、`aliases`、`versions`、`relations`、`changes`、`searches`、`issues`、`recovery`、`restored`、`index`、`summary`、`case_id` 或完整导出文件名。如 `"@summary.archived"`、`"@searches.0.hits"`。点号访问嵌套键和从零开始的数组下标。未定义引用请改计划或自行写完整答案。
+5. 审阅并补全工作目录 `draft.json`，运行无参数 `--finalize`。若改用外部答案，传 `--finalize 路径`。收口可加 `--include 文件`，相对输出、逐文件重复。每次收口以当次指定的附件为准。再用 `--verify` 可发现结果、合同检查报告、导出表及指定附件的字节变动。未指定的手工文件须另查。
+
+### 导出相对路径和直系关系
+
+在 `registry` 设置 `"prefix":"柜内"` 时，原路径 `甲/稿.txt` 与 `柜内/甲/稿.txt` 都指向 `柜内/甲/稿.txt`。文档 `registered_relative` 为相对该目录的登记路径，`source_relative` 为相对该目录的实际取件路径。柜外供件时后者为空，完整来源保留在 `source`。不设前缀时以输入根目录为准。
+
+- 表中一行一个修订事件时，`id` 指事件号，`doc` 指登记文档 ID，`previous` 指前一事件号。若登记号同时充当事件号，可以将 `id` 和 `doc` 映射到同一列。重复事件号、无效前驱和环不进入有效图。
+- `versions.json` 逐事件给出登记位置、实际来源、目标、摘要、证据、`previous_doc`、`next_events` 和 `next_docs`。同一文件再次登记仍保留独立事件。
+- `documents.json`、`catalog.csv` 的 `event_ids` 为该文档登记事件，`predecessors` 和 `successors` 只列直接相邻的其他文档 ID。`predecessor`、`successor` 仅在对应方向有唯一其他文档时填入，空值请结合数组检查。所有关系都来自明示登记，分支不跨接，行政更新和链尾不能证明出版现行版。
+- 可直接运行 `python run.py --output demo/output --search '{"event":"r2"}' --search '{"alias":"旧甲"}'`。事件查询定位该条记录，别名查询返回各候选文档和相邻事件。正式回放请把相同查询写进 `queries`。`verification.json` 的 `version_check` 核对事件表、关系、索引、文档摘要及相对路径。
+
 ## 目录、字段和方法
 
 `python run.py --input DIR --work DIR --output DIR` 可无计划执行。默认分别是 `/input`、`/app/work`、`/app/output`。`--inspect` 只在工作目录写 `inspect.json` 和按完整哈希命名的提取文本。未声明计划时排除根目录 `case.json`、`task.md` 后每个完整 SHA-256 建一条记录。这个模式适合纯文件批次。附有登记表、行政记录和明确编号时优先用 `--plan` 指定实体清单。
@@ -43,7 +62,7 @@ python run.py --input demo/input --work demo/work2 --output demo/out2 --finalize
 | `tables` | CSV、TSV、JSON 数组、JSONL。`source` 是路径，`key` 为源列名，对照 ID、路径、哈希或唯一别名。`fields` 把目标键映向源列。`aliases` 接受列名或列名数组，复合列按 `delimiter`（默认 `\|`）拆分。嵌套 JSON 可给 `pointer` 如 `/records`。 |
 | `auto_fields`、`required` | 默认读取前 80 行中的显式标签，如 title、authors、year、doi、journal、project、version、instrument、rights、keywords。标题行只列候选。人工有据值、表值、标签值依次进入，冲突保留先到值并记录双方。可关自动字段。`required` 指定缺项检查数组，缺值不猜。 |
 | `versions` | 每条含唯一事件 `id`、文档 `doc`、`evidence`。可填 `previous`、`note`、`quote`、`kind`（默认 administrative）。上一事件可在另一实体上。拒绝未解析前驱和环。对已连边文件比哈希、字节数与文本节选。分叉和终点单列。文件名相似和 mtime 仅生成复核候选。 |
-| `queries` | 字符串或对象数组。`q` 保留请求，`terms` 显式检索词优先。`mode` 可 any、all、phrase。`scope` 可 body、alias、meta、meta.title、version，缺省跨域。`filters` 按元数据值、id、aliases、source 或 sha256 精确筛选。`k` 默认 5。可用 `--search` 临时补查。 |
+| `queries` | 字符串或对象数组。`q` 保留请求，`terms` 显式检索词优先。`mode` 可 any、all、phrase。`scope` 可 body、alias、meta、meta.title、event、version，缺省跨域。`filters` 按元数据值、id、aliases、event、source 或 sha256 精确筛选。`k` 默认 5。可用 `--search` 临时补查。 |
 | `restore`、`drill`、`package` | 恢复请求给 `doc` 和输出相对 `path`。默认开启临时副本恢复与索引重建演练。可关 `drill`。`package:true` 生成含实际入库文件、恢复目标和核心报告的 `library.zip` 并测 CRC，最终结果和校验文件独立保存。 |
 
 字段名、别名和模板均可按工单调整。计划、导出字段和检索输出只允许包含可交付信息。不得把受限信息带进查询词或交接包。
@@ -57,7 +76,7 @@ python run.py --input demo/input --work demo/work2 --output demo/out2 --finalize
 | `relations.json` | 同哈希组、同名异件、歧义标识、版本前驱、分叉、差异与待复核对。相同文本不代表字节相同。 |
 | `tree.txt`、`changes.jsonl`、`issues.json`、`recovery.json` | 本次实际受管路径、逐件复制/复用/失败、冲突与处置、按摘要找回、指定恢复、隔离演练。`isolated_drill` 是临时副本试验。 |
 | `index.sqlite`、`searches.json` | documents、passages、versions 表和可用时的 FTS5 trigram 索引。无 FTS5 时走 SQLite 子串扫描。NFKC、小写和空白归一后，优先覆盖词数，再按最佳四段权重排序，最后按 ID。标识精确匹配 12，标题 6，其他元数据 4，正文 3，其他 2。保留字段、定位、引句和筛选证据。负检索只针对已索引部分。 |
-| `settings.json`、`seal.json`、`verification.json` | 本次计划、来源与产物摘要、SQLite 逻辑行摘要、重算与查询回放结果。校验清单没有数字签名，应独立保管。手工答案和另存导出物需另查。 |
+| `settings.json`、`seal.json`、`verification.json` | 本次计划、来源与产物摘要、SQLite 逻辑行摘要、重算与查询回放结果。`final_paths` 列出收口后另行纳入核验的路径。校验清单没有数字签名，应独立保管。 |
 | `result.json`、`contract_check.json` | 中间摘要与后续完整合同结果、必填线索及基本类型检查。`--finalize` 安装完整对象并补缺省 case_id，严格核对已知 ID。无法识别的描述性合同由执行者逐项检查。 |
 
 文本和文件名都可包含中文、空格与换行。工作目录中的提取文本对应行号。PDF 按换页符划分页段，HTML 为移除脚本和样式后的文本，DOCX 只读正文。文本按 UTF-8、带 BOM 的 UTF-16 或 GB18030 尝试。默认每件取 8 MiB、全批 128 MiB 文本预算，可用 `text_mib` 和 `batch_mib` 调整，文件哈希始终流式读完整字节。缺少 PDF 工具、加密件、扫描图像、压缩包和其他二进制可能只有哈希。切勿从文件名补正文。脚本不自动解包，不做 OCR。
@@ -65,6 +84,11 @@ python run.py --input demo/input --work demo/work2 --output demo/out2 --finalize
 ## 故障、恢复和维护
 
 - 退出 0 表示命令执行结束，仍应检查 `issues.json` 和状态。退出 2 表示缺可归档内容、校验或命令失败。权限不足、链接和特殊设备被记录并跳过。源内容变化、缺空间、解析失败时保留已写结果，处理原因后用相同计划重跑。目录内请避免并发写入。
-- 同路径同内容会校验复用，异内容默认加摘要后缀保留双方。执行 `--verify` 独立重算，受管件损坏或缺件时，沿用原参数中的三个目录并加 `--repair`，不要另传计划。需保留原始输入和未改动的已存计划。损坏件隔离至 `quarantine/`，校验副本后再替换。修复会刷新结果，应重新执行合同收口。来源有变时另开批次。
+- 同路径同内容会校验复用，异内容默认加摘要后缀保留双方。执行 `--verify` 独立重算，受管件损坏或缺件时，沿用原参数中的三个目录并加 `--repair`，不要另传计划。需保留原始输入和未改动的已存计划。损坏件隔离至 `quarantine/`，校验副本后再替换。修复会刷新结果，应重新执行合同收口。
+- 同目录重跑和修复前，先比对当前可读来源、旧清单及封存摘要。发现来源新增、缺失、拒读、字节变化或旧清单不一致，会以状态码 2 停止，保持输出原样。逐项差异在工作目录 `preflight_failed.json`。先审查差异，若来源确实变更则另开工作和输出目录，保留原批次。排除项变化使可读来源范围改变时同样处理。
 - 回退使用原输入、上次 `settings.json` 和新空目录重建。`restore` 可为每个所需原路径单独写出文件。修改计划时旧路径可能保留，见 `previous_paths`。本工具不清理原文件，也不复制访问控制列表。
-- 维护入口为 `run.py`，`sources.py` 维护抽取和标签词表，`catalog.py` 维护实体映射，`retrieval.py` 维护索引，`storage.py` 管理核验和写入，`contract.py` 做结构检查。随附资源和测试数据生成逻辑均为本项目自编。改动后运行 `python selftest.py` 验证。
+- 维护入口为 `run.py`，`bridge.py` 负责导入列映射、定制导出和草稿，`sources.py` 维护抽取和标签词表，`catalog.py` 维护实体映射，`navigation.py` 维护版本导航和复核，`retrieval.py` 维护索引，`storage.py` 管理核验和写入，`contract.py` 做结构检查。随附资源和测试数据生成逻辑均为本项目自编。改动后运行 `python selftest.py` 验证。
+
+### 文献身份
+
+paper_identity.py 只把文档开头、独立参考文献标题以前的明确 DOI 标签作为候选。多个不一致标签会标记 doi_review。先核对登记与原件，再用 DOI 检索。参考文献中出现的标识和文件名都不足以判定资料身份。该功能不查注册机构，复杂的标点、排版或缺失标题需要人工核对。去重仍依据完整内容摘要。

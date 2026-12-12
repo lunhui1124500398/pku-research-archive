@@ -8,14 +8,17 @@ import shutil
 import tempfile
 from pathlib import Path, PurePosixPath
 
-from retrieval import compact, search, signature
+from contextlib import closing
+
+import navigation
+from retrieval import compact, connect, search, signature
 from sources import link, norm, sha
 
 
 RESERVED = {"result.json", "manifest.jsonl", "catalog.csv", "documents.json", "changes.jsonl",
             "relations.json", "recovery.json", "issues.json", "searches.json", "index.sqlite",
             "seal.json", "verification.json", "settings.json", "tree.txt", "contract_check.json",
-            "aliases.json", "quarantine", "library.zip"}
+            "aliases.json", "versions.json", "quarantine", "library.zip"}
 
 
 def safe(root, name, native=False):
@@ -64,7 +67,9 @@ def jsonl(rows):
 
 
 def csv_catalog(docs):
-    columns = ["id", "source", "target", "sha256", "bytes", "aliases", "copies", "missing"]
+    columns = ["id", "source", "target", "sha256", "bytes", "aliases", "copies", "missing",
+               "registered_relative", "source_relative", "event_ids", "predecessor", "successor",
+               "predecessors", "successors"]
     fields = sorted({k for d in docs for k in d["metadata"]})
     out = io.StringIO()
     w = csv.writer(out)
@@ -80,14 +85,15 @@ def slug(s):
     return value.encode()[:120].decode("utf8", "ignore") or "unknown"
 
 
-def destination(d, plan):
-    if d.get("dest"):
+def destination(d, plan, template=None):
+    if template is None and d.get("dest"):
         return d["dest"]
-    p = PurePosixPath(d["source"])
+    p = PurePosixPath(d["registered"])
     params = {**d["metadata"], "id": d["id"], "name": p.name, "stem": p.stem,
+              "actual_name": PurePosixPath(d["source"]).name,
               "ext": p.suffix, "type": p.suffix.lower().lstrip(".") or "other",
               "sha256": d["sha256"], "sha12": d["sha256"][:12]}
-    fmt = plan.get("template", "library/{type}/{stem}--{sha12}{ext}")
+    fmt = template if template is not None else plan.get("template", "library/{type}/{stem}--{sha12}{ext}")
     return re.sub(r"\{([^{}]+)\}", lambda m: slug(params.get(m[1], "unknown"))
                   if m[1] != "ext" else p.suffix, fmt)
 
@@ -162,12 +168,14 @@ def place(out, src, requested, expected, used, repairable, warn):
     return dict(info, action=action, target=rel, verified=True)
 
 
-def verify(out, root, seal, skip_source=False):
+def verify(out, root, seal, skip_source=False, check_final=True):
     errors, source_count, output_count = [], 0, 0
-    for base, label in ((out, "artifacts"), (root, "sources")):
+    for base, label in ((out, "artifacts"), (root, "sources"), (out, "final")):
         if label == "sources" and skip_source:
             continue
-        for rel, expected in seal[label].items():
+        if label == "final" and not check_final:
+            continue
+        for rel, expected in seal.get(label, {}).items():
             try:
                 actual = sha(safe(base, rel, native=label == "sources"))
                 if actual != expected:
@@ -178,11 +186,17 @@ def verify(out, root, seal, skip_source=False):
                     output_count += 1
             except (ValueError, OSError) as e:
                 errors.append({"where": label, "path": rel, "error": str(e)})
-    replayed = 0
+    replayed, links = 0, None
     try:
         db = safe(out, "index.sqlite")
         if signature(db) != seal["index"]:
             errors.append({"error": "index logical signature differs"})
+        if "versions.json" in seal["artifacts"]:
+            with closing(connect(db)) as con:
+                indexed = {k: json.loads(v) for k, v in con.execute("SELECT id,data FROM versions")}
+            prefix = read(safe(out, "settings.json")).get("registry", {}).get("prefix", "")
+            links = navigation.validate(read(safe(out, "documents.json")), read(safe(out, "versions.json")),
+                                        read(safe(out, "relations.json")), indexed, prefix, seal)
         for result in read(safe(out, "searches.json")):
             if search(db, result["query"]) != result:
                 errors.append({"error": "query replay differs", "query": result["query"]})
@@ -191,4 +205,6 @@ def verify(out, root, seal, skip_source=False):
     except Exception as e:
         errors.append({"error": "index integrity/replay: " + str(e)})
     return {"ok": not errors, "sources_checked": source_count, "source_check_skipped": skip_source,
-            "artifacts_checked": output_count, "queries_replayed": replayed, "errors": errors}
+            "final_paths": sorted(seal.get("final", {})) if check_final else [],
+            "artifacts_checked": output_count, "queries_replayed": replayed,
+            "version_check": links, "errors": errors}
