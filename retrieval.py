@@ -1,0 +1,170 @@
+"""Portable SQLite index and deterministic, citation-bearing lexical retrieval."""
+import hashlib
+import json
+import sqlite3
+from collections import defaultdict
+from contextlib import closing
+
+from sources import norm
+
+
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def passages(doc, text, versions):
+    source = doc["source"]
+    for alias in dict.fromkeys([doc["id"], source, *doc["aliases"]]):
+        loc = doc["alias_sources"].get(alias, alias if alias in doc["copies"] else source)
+        yield "alias", loc, alias
+    for field, value in doc["metadata"].items():
+        yield "meta." + field, doc["provenance"][field]["evidence"], (
+            value if isinstance(value, str) else compact(value))
+    for ev in versions:
+        if ev.get("doc") == doc["id"]:
+            yield "version", ev["evidence"], compact(ev)
+    # Preserve exact excerpts. Limit long lines and overlap windows for minified input.
+    page = 1
+    begin = 1
+    buf = ""
+    for n, line in enumerate(text.split("\n"), 1):
+        for i, part in enumerate(line.split("\f")):
+            if buf and (i or len(buf) + len(part) > 600):
+                yield "body", f"{source}#p{page}:L{begin}-L{n if i else n-1}", buf.rstrip("\n")
+                buf = ""
+            page += bool(i)
+            if not buf:
+                begin = n
+            while len(part) > 600:
+                yield "body", f"{source}#p{page}:L{n}", part[:600]
+                part = part[480:]
+            if part.strip() or buf:
+                buf += part + "\n"
+    if buf.strip():
+        yield "body", f"{source}#p{page}:L{begin}-L{n}", buf.rstrip("\n")
+
+
+def build(db, docs, texts, versions):
+    with closing(sqlite3.connect(str(db))) as con:
+        con.executescript("""
+        CREATE TABLE documents(id TEXT PRIMARY KEY, source TEXT, target TEXT,
+                               sha256 TEXT, metadata TEXT, aliases TEXT);
+        CREATE TABLE passages(pid INTEGER PRIMARY KEY, doc TEXT, field TEXT,
+                              locator TEXT, quote TEXT, normalized TEXT);
+        CREATE INDEX by_doc ON passages(doc, field);
+        CREATE INDEX exact ON passages(normalized);
+        CREATE TABLE versions(id TEXT PRIMARY KEY, doc TEXT, data TEXT);
+        """)
+        for d in docs:
+            con.execute("INSERT INTO documents VALUES (?,?,?,?,?,?)",
+                        (d["id"], d["source"], d.get("target"), d["sha256"],
+                         compact(d["metadata"]), compact(d["aliases"])))
+            con.executemany("INSERT INTO passages(doc,field,locator,quote,normalized) VALUES (?,?,?,?,?)",
+                            ((d["id"], field, loc, q, norm(q)) for field, loc, q
+                             in passages(d, texts.get(d["source"], ""), versions) if q.strip()))
+        for v in versions:
+            con.execute("INSERT INTO versions VALUES (?,?,?)", (v["id"], v["doc"], compact(v)))
+        try:
+            con.execute("CREATE VIRTUAL TABLE trigrams USING fts5(normalized, tokenize='trigram')")
+        except sqlite3.OperationalError:
+            engine = "sqlite/instr"
+        else:
+            con.execute("INSERT INTO trigrams(rowid, normalized) SELECT pid, normalized FROM passages")
+            engine = "sqlite/fts5-trigram"
+        con.commit()
+        return engine
+
+
+def connect(db):
+    return sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def signature(db):
+    dig = hashlib.sha256()
+    with closing(connect(db)) as con:
+        if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("SQLite integrity_check failed")
+        counts = {}
+        for t in ("documents", "passages", "versions"):
+            n = 0
+            for row in con.execute(f"SELECT * FROM {t} ORDER BY 1"):
+                dig.update((compact(row) + "\n").encode())
+                n += 1
+            counts[t] = n
+        return dict(counts, logical_sha256=dig.hexdigest())
+
+
+def excerpt(s, terms):
+    if len(s) <= 270:
+        return s
+    at = [norm(s).find(t) for t in terms]
+    i = max(0, min((p for p in at if p >= 0), default=0) - 80)
+    return s[i:i + 270]
+
+
+def search(db, query):
+    obj = {"q": query} if isinstance(query, str) else query
+    q = obj.get("q", "")
+    filters = obj.get("filters", {})
+    k = min(1000, max(1, int(obj.get("k", 5))))
+    mode = obj.get("mode", "any")
+    if mode not in ("all", "any", "phrase"):
+        raise ValueError("mode requires all/any/phrase")
+    parts = obj.get("terms", [q] if mode == "phrase" else q.split())
+    if isinstance(parts, str):
+        parts = [parts]
+    terms = list(dict.fromkeys(norm(t) for t in parts if norm(t)))
+    if not terms and not filters:
+        raise ValueError("empty query without filters")
+    scope = obj.get("scope", "")
+    hits = defaultdict(dict)
+    evidence = defaultdict(list)
+    with closing(connect(db)) as con:
+        docs = {}
+        for ident, src, target, h, md, aliases in con.execute("SELECT * FROM documents"):
+            meta = json.loads(md)
+            lookup = {**meta, "id": ident, "source": src, "sha256": h, "aliases": json.loads(aliases)}
+            if all(f in lookup and norm(val) in [norm(x) for x in (
+                    lookup[f] if isinstance(lookup[f], list) else [lookup[f]])] for f, val in filters.items()):
+                docs[ident] = (src, target, meta.get("title"))
+                for key, value in filters.items():
+                    if key == "sha256":
+                        evidence[ident].append({"field": key, "locator": src, "value": h})
+                        continue
+                    field = "alias" if key in ("id", "source", "aliases") else "meta." + key
+                    for loc, quote in con.execute(
+                            "SELECT locator,quote FROM passages WHERE doc=? AND field=?", (ident, field)):
+                        if field != "alias" or norm(quote) == norm(value):
+                            evidence[ident].append({"field": key, "locator": loc, "value": quote})
+                            break
+        trigram = con.execute("SELECT 1 FROM sqlite_master WHERE name='trigrams'").fetchone()
+        for t in terms:
+            sql = "SELECT pid,doc,field,locator,quote,normalized FROM passages WHERE instr(normalized,?)"
+            params = [t]
+            if trigram and len(t) >= 3 and "\x00" not in t:
+                sql += " AND pid IN (SELECT rowid FROM trigrams WHERE trigrams MATCH ?)"
+                params.append('"' + t.replace('"', '""') + '"')
+            for pid, did, field, loc, quote, normalized in con.execute(sql, params):
+                if did not in docs or (scope and not (field == scope or field.startswith(scope + "."))):
+                    continue
+                w = 12 if field == "alias" and t == normalized else (
+                    6 if field == "meta.title" else 4 if field.startswith("meta.") else
+                    3 if field == "body" else 2)
+                hit = hits[did].setdefault(pid, {"field": field, "locator": loc, "quote": quote,
+                                                  "terms": [], "weight": 0})
+                hit["terms"].append(t)
+                hit["weight"] += w
+    ranked = []
+    for did, (src, dest, title) in docs.items():
+        best = sorted(hits[did].values(), key=lambda r: (-len(r["terms"]), -r["weight"], r["locator"]))
+        found = sorted({t for h in best for t in h["terms"]})
+        if (terms and not found) or (mode == "all" and len(found) != len(terms)):
+            continue
+        for h in best[:4]:
+            h["quote"] = excerpt(h["quote"], h["terms"])
+        ranked.append({"doc": did, "source": src, "target": dest, "title": title,
+                       "matched_terms": found, "score": sum(h["weight"] for h in best[:4]),
+                       "evidence": best[:4], "filter_evidence": evidence[did]})
+    ranked.sort(key=lambda h: (-len(h["matched_terms"]), -h["score"], h["doc"]))
+    return {"query": obj, "terms": terms, "status": "matched" if ranked else "no_match",
+            "total": len(ranked), "hits": ranked[:k]}

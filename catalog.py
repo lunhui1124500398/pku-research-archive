@@ -1,0 +1,255 @@
+"""Resolve physical evidence, curated document identities and revision records separately."""
+import difflib
+import json
+import re
+from collections import defaultdict
+from pathlib import PurePosixPath
+
+from sources import candidates, forbidden, grouped, norm, table_rows
+
+
+def filename(path):
+    return PurePosixPath(path).name
+
+
+def as_list(value):
+    return value if isinstance(value, list) else [value]
+
+
+def defined(value):
+    return value is not None and value != "" and value != [] and value != {}
+
+
+def resolve_evidence(loc, files, texts, quote=""):
+    if not isinstance(loc, str) or not loc:
+        raise ValueError("supply evidence as relative input path, optionally #L1 or #/json/pointer")
+    path, anchor = (loc, "") if loc in files else (loc.rsplit("#", 1) if "#" in loc else (loc, ""))
+    if path not in files:
+        raise ValueError("unknown evidence file " + path)
+    text = texts.get(path, "")
+    start = re.fullmatch(r"L(\d+)(?:-L?(\d+))?", anchor)
+    if start:
+        lines = text.split("\n")
+        a, b = int(start[1]), int(start[2] or start[1])
+        if not (1 <= a <= b <= len(lines)):
+            raise ValueError("invalid line locator " + loc)
+        text = "\n".join(lines[a-1:b])
+    elif anchor.startswith("/"):
+        item = json.loads(text)
+        for part in anchor[1:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            item = item[int(part)] if isinstance(item, list) else item[part]
+        text = json.dumps(item, ensure_ascii=False)
+    elif anchor:
+        raise ValueError("unsupported locator " + loc)
+    if quote and quote not in text:
+        raise ValueError("quote not found at " + loc)
+    return "exact_quote" if quote else "locator_only"
+
+
+def assign(doc, key, fact, warn):
+    if not defined(fact.get("value")):
+        return
+    old = doc["metadata"].get(key)
+    if old is not None and old != fact["value"]:
+        warn("metadata_conflict", doc=doc["id"], field=key, kept=old,
+             kept_evidence=doc["provenance"][key]["evidence"], alternative=fact,
+             action="verify against original; curate a resolution in plan")
+        return
+    if old is None:
+        doc["metadata"][key] = fact["value"]
+        doc["provenance"][key] = {k: v for k, v in fact.items() if k != "value"}
+
+
+def references(docs):
+    names = defaultdict(set)
+    for d in docs:
+        for s in (d["id"], d["sha256"], d["source"], *d["aliases"]):
+            names[norm(s)].add(d["id"])
+    return names
+
+
+def make_catalog(plan, files, texts, warn):
+    tables = plan.get("tables", [])
+    controls = {"case.json", "task.md", *(t["source"] for t in tables), *plan.get("exclude", [])}
+    buckets = defaultdict(list)
+    for p in files:
+        if p not in controls:
+            buckets[files[p]["sha256"]].append(p)
+    selected = plan.get("documents")
+    if selected is None:
+        selected = {"D-" + h[:16]: p[0] for h, p in buckets.items()}
+    if not isinstance(selected, dict):
+        raise ValueError("documents must map id to source path or object")
+    by_id = {}
+    for ident, spec in selected.items():
+        if isinstance(spec, str):
+            spec = {"source": spec}
+        registered = p = spec["source"]
+        if forbidden(registered, plan.get("skip", [])):
+            warn("forbidden_registration", doc=ident, source=registered,
+                 action="withheld; do not reconstruct restricted ID from a duplicate")
+            continue
+        expected = spec.get("expected_sha256", "").lower()
+        actual = files.get(p, {}).get("sha256")
+        if not actual or (expected and actual != expected):
+            options = buckets.get(expected, [])
+            if not options:
+                warn("source_hash_mismatch" if actual else "missing_source", doc=ident, source=p,
+                     actual=actual, expected=expected or None, action="not admitted; seek verified copy")
+                continue
+            p = options[0]
+            warn("recovered_by_hash", doc=ident, source=registered, actual=actual, expected=expected,
+                 matched=options, selected=p, action="admitted from exact copy; review registered path")
+        h = files[p]["sha256"]
+        copies = [s for s in buckets.get(h, []) if s != p]
+        aliases = [filename(p), *copies, *(filename(s) for s in copies)]
+        alias_sources = {}
+        for raw in as_list(spec.get("aliases", [])):
+            name = raw["value"] if isinstance(raw, dict) else raw
+            if isinstance(raw, dict):
+                try:
+                    resolve_evidence(raw["evidence"], files, texts, raw.get("quote"))
+                except (KeyError, TypeError, ValueError, IndexError) as e:
+                    warn("invalid_alias_evidence", doc=ident, rejected=raw, reason=str(e))
+                    continue
+            if name in files and files[name]["sha256"] != h:
+                warn("alias_different_bytes", doc=ident, source=name,
+                     action="not merged; inspect as separate record or logical rename")
+            elif name:
+                aliases.append(name)
+                alias_sources[name] = raw["evidence"] if isinstance(raw, dict) else spec.get("evidence", "plan")
+        d = by_id[ident] = {"id": ident, "source": p, "sha256": h, "bytes": files[p]["bytes"],
+                            "aliases": aliases, "copies": copies, "metadata": {}, "provenance": {},
+                            "target": None, "dest": spec.get("dest"), "alias_sources": alias_sources}
+        if registered != p:
+            d["registered_source"] = registered
+            d["registered_sha256"] = actual
+            if not actual:
+                d["aliases"].append(registered)
+        for field, raw in spec.get("metadata", {}).items():
+            fact = dict(raw) if isinstance(raw, dict) and "value" in raw else {"value": raw}
+            if not defined(fact["value"]):
+                continue
+            fact.setdefault("evidence", spec.get("evidence", p))
+            try:
+                fact["checked"] = resolve_evidence(fact["evidence"], files, texts, fact.get("quote"))
+            except (ValueError, KeyError, TypeError, IndexError) as e:
+                warn("invalid_evidence", doc=ident, field=field, reason=str(e), rejected=fact)
+                continue
+            fact["method"] = "curated"
+            assign(d, field, fact, warn)
+    docs = list(by_id.values())
+    if not docs:
+        warn("no_documents", action="check input permissions and plan")
+    for t in tables:
+        p, key = t["source"], t["key"]
+        names = references(docs)
+        try:
+            for loc, row in table_rows(texts[p], p, t.get("pointer", "")):
+                ids = names.get(norm(row[key]), set())
+                if len(ids) != 1:
+                    warn("ambiguous_key" if ids else "unmatched_key", locator=loc,
+                         value=row[key], candidates=sorted(ids), action="use unique id or full path")
+                    continue
+                d = by_id[next(iter(ids))]
+                for k, col in t.get("fields", {}).items():
+                    if col not in row:
+                        warn("missing_column", locator=loc, column=col)
+                        continue
+                    assign(d, k, {"value": row[col], "method": "table", "evidence": loc, "column": col}, warn)
+                for col in as_list(t.get("aliases", [])):
+                    for val in as_list(row.get(col, [])):
+                        if val:
+                            for alias in str(val).split(t.get("delimiter", "|")):
+                                name = alias.strip()
+                                if name in files and files[name]["sha256"] != d["sha256"]:
+                                    warn("alias_different_bytes", doc=d["id"], source=name, locator=loc)
+                                elif name:
+                                    d["aliases"].append(name)
+                                    d["alias_sources"][name] = loc
+        except (ValueError, TypeError, IndexError, KeyError, AttributeError) as e:
+            warn("table_error", source=p, reason=str(e), action="inspect mapping, encoding and row shape")
+    for d in docs:
+        d["aliases"] = list(dict.fromkeys(d["aliases"]))
+        if plan.get("auto_fields", True):
+            for key, fact in candidates(texts.get(d["source"], ""), d["source"]).items():
+                if fact["method"] == "heading candidate":
+                    d["title_candidate"] = fact
+                else:
+                    assign(d, key, fact, warn)
+        d["missing"] = [x for x in plan.get("required", []) if x not in d["metadata"]]
+        if d["missing"]:
+            warn("missing_metadata", doc=d["id"], fields=d["missing"], action="seek evidence; leave unknown")
+    ambiguous = {key: sorted(ids) for key, ids in references(docs).items() if len(ids) > 1}
+    return docs, ambiguous
+
+
+def compare(left, right, texts):
+    if left["sha256"] == right["sha256"]:
+        return {"bytes_equal": True}
+    a, b = [texts.get(d["source"], "") for d in (left, right)]
+    result = {"bytes_equal": False, "size_change": right["bytes"] - left["bytes"]}
+    if a and b:
+        result["extracted_text_equal"] = a == b
+        aa, bb = a[:50000].splitlines(), b[:50000].splitlines()
+        changes = difflib.unified_diff(aa, bb, left["source"], right["source"], n=1, lineterm="")
+        result["diff_excerpt"] = "\n".join(list(changes)[:24])[:1800]
+        result["diff_scope"] = "first 50000 extracted characters, at most 24 lines / 1800 characters"
+    return result
+
+
+def relations(plan, files, texts, docs, ambiguous, warn):
+    by_id = {d["id"]: d for d in docs}
+    events = {}
+    for supplied in plan.get("versions", []):
+        v = dict(supplied)
+        v.setdefault("kind", "administrative")
+        try:
+            if v["id"] in events or v["doc"] not in by_id:
+                raise ValueError("duplicate event ID or unknown document ID")
+            v["checked"] = resolve_evidence(v["evidence"], files, texts, v.get("quote"))
+            events[v["id"]] = v
+        except (KeyError, TypeError, ValueError, IndexError) as e:
+            warn("invalid_version", rejected=v, reason=str(e))
+    rejected = set()
+    for k in events:
+        seen = set()
+        head = k
+        while head:
+            if head not in events or head in seen:
+                warn("version_cycle" if head in seen else "unknown_predecessor", event=k, at=head,
+                     action="fix chain and rerun; withheld from index")
+                rejected.add(k)
+                break
+            seen.add(head)
+            head = events[head].get("previous")
+    for key in rejected:
+        del events[key]
+    children = defaultdict(list)
+    for v in events.values():
+        prior = v.get("previous")
+        if prior:
+            children[prior].append(v["id"])
+            v["comparison"] = compare(by_id[events[prior]["doc"]], by_id[v["doc"]], texts)
+    duplicates = grouped(files, lambda s: files[s]["sha256"])
+    collisions = []
+    for name, paths in grouped(files, lambda s: norm(filename(s))).items():
+        if len({files[p]["sha256"] for p in paths}) > 1:
+            collisions.append({"name": name, "distinct_content": paths})
+    # Only suggest review. Neither names nor filesystem times establish supersession.
+    def stem(d):
+        s = norm(PurePosixPath(d["source"]).stem)
+        return re.sub(r"(?:[ ._-]?(?:v(?:er)?\d+(?:\.\d+)*|draft|final|copy|备份|修订|终稿|副本))+$", "", s)
+    pairs = []
+    for group in grouped(docs, stem).values():
+        group.sort(key=lambda d: (files[d["source"]]["mtime_ns"], d["source"]))
+        for a, b in zip(group, group[1:]):
+            if a["sha256"] != b["sha256"]:
+                pairs.append({"a": a["id"], "b": b["id"], "basis": "normalized stem; order by mtime only",
+                              "comparison": compare(a, b, texts)})
+    return {"byte_identical_sources": duplicates, "name_collisions": collisions,
+            "ambiguous_identifiers": ambiguous, "versions": list(events.values()),
+            "branch_points": {k: vv for k, vv in children.items() if len(vv) > 1},
+            "chain_tips_not_necessarily_current": sorted(set(events) - set(children)),
+            "review_only": pairs}
