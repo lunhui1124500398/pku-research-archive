@@ -133,10 +133,14 @@ def make_catalog(plan, files, texts, warn):
         if registered != p:
             d["registered_source"] = registered
             d["registered_sha256"] = actual
-            if not actual:
-                for alias in (registered, filename(registered)):
-                    d["aliases"].append(alias)
-                    d["alias_sources"][alias] = spec.get("registry_row", "plan")
+            # A logical address remains a registration even after somebody
+            # replaces its bytes. Do not count the occupant as a physical copy.
+            for alias in (registered, filename(registered)):
+                d["aliases"].append(alias)
+                d["alias_sources"][alias] = spec.get("registry_row", "plan")
+            if actual:
+                warn("occupied_registration", doc=ident, source=registered, actual=actual,
+                     selected=p, action="check registry and occupant separately before joining by path")
         for field, raw in spec.get("metadata", {}).items():
             fact = dict(raw) if isinstance(raw, dict) and "value" in raw else {"value": raw}
             if not defined(fact["value"]):
@@ -171,9 +175,18 @@ def make_catalog(plan, files, texts, warn):
     for t in passes:
         p, key = t["source"], t["key"]
         names = references(docs, reserved)
+        if t.get("by") == "registered":
+            names = defaultdict(set)
+            for ident, item in selected.items():
+                source = {"source":item} if isinstance(item, str) else item
+                for path in [source["source"], *source.get("reserved_paths", [])]:
+                    if path:
+                        names[path].add(ident)
+        elif "by" in t:
+            raise ValueError("tables.by may be omitted or set to registered")
         try:
             for loc, row in table_rows(texts[p], p, t.get("pointer", "")):
-                ids = names.get(norm(row[key]), set())
+                ids = names.get(row[key] if t.get("by") == "registered" else norm(row[key]), set())
                 if len(ids) != 1:
                     warn("ambiguous_key" if ids else "unmatched_key", locator=loc,
                          value=row[key], candidates=sorted(ids), action="use unique id or full path")

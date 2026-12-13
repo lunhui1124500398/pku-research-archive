@@ -13,6 +13,7 @@ import zipfile
 import bridge
 import batch
 import contract
+import delivery
 import navigation
 from catalog import make_catalog, relations
 from retrieval import build, search, signature
@@ -357,6 +358,7 @@ def main():
         ap.add_argument("--" + key, type=Path, default=Path(default))
     ap.add_argument("--plan", type=Path, help="JSON settings from work order")
     ap.add_argument("--include", action="append", default=[], help="also seal a custom output path at finalize")
+    ap.add_argument("--partial", metavar="REASON", help="install a documented partial delivery with unresolved checks")
     ap.add_argument("--skip", action="append", default=[], help="forbidden relative path/glob, repeatable")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--inspect", action="store_true", help="scan into work only")
@@ -368,6 +370,8 @@ def main():
     args = ap.parse_args()
     if args.include and not args.finalize:
         raise ValueError("--include requires --finalize")
+    if args.partial is not None and (not args.finalize or not args.partial.strip()):
+        raise ValueError("--partial needs --finalize and a non-empty reason")
     root, work, out = [path.resolve() for path in (args.input, args.work, args.output)]
     if any(a.is_relative_to(b) or b.is_relative_to(a) for a, b in ((root, work), (root, out), (work, out))):
         raise ValueError("input, work and output must be disjoint directories")
@@ -395,7 +399,22 @@ def main():
                 show({"verification": checked, "contract": report})
                 return 2
             extra = {}
-            for name in args.include:
+            attachments = list(args.include)
+            settings = read(safe(out, "settings.json"))
+            if "delivery" in settings:
+                report["delivery"] = review = delivery.check(settings["delivery"], answer, root, out,
+                                                             seal["sources"], settings.get("text_mib", 8))
+                if not review["ok"] and not args.partial:
+                    show(report)
+                    return 2
+                attachments.extend(review["checked_output_files"])
+            if args.partial:
+                if "delivery" not in settings or report["delivery"]["ok"]:
+                    raise ValueError("--partial applies to unresolved delivery checks; see contract_check.json")
+                if str(answer.get("status", "")).casefold() in ("ok", "complete", "completed", "success", "passed"):
+                    raise ValueError("answer claims completion; record the outstanding delivery in the answer first")
+                report["partial_reason"] = args.partial.strip()
+            for name in attachments:
                 p = safe(out, name)
                 if p.relative_to(out).as_posix() in ("seal.json", "verification.json"):
                     raise ValueError("cannot include a mutable verification record")

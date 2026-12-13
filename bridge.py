@@ -41,7 +41,7 @@ def expand(plan, texts, warn):
         ref = conf.pop("from")
         path, pointer = (ref, "") if ref in texts else ref.rsplit("#", 1) if "#" in ref else (ref, "")
         result["exclude"].append(path)
-        entries, blocked, declared_names = {}, set(), {}
+        entries, blocked, declared_names, declared_paths = {}, set(), {}, {}
         if kind == "registry":
             fields = conf.pop("fields", {})
             delimiter = conf.pop("delimiter", "|")
@@ -75,7 +75,11 @@ def expand(plan, texts, warn):
                     names = declared_names.setdefault(ident, [])
                     names.extend(aliases)
                     if obj.get("source"):
-                        names.extend([obj["source"],PurePosixPath(obj["source"]).name])
+                        path_value = obj["source"]
+                        if prefix and not path_value.startswith(prefix + "/"):
+                            path_value = prefix + "/" + path_value
+                        names.extend([obj["source"],path_value,PurePosixPath(path_value).name])
+                        declared_paths.setdefault(ident, []).append(path_value)
                 if not ident or not obj.get("source"):
                     if ident:
                         blocked.add(ident)
@@ -87,9 +91,6 @@ def expand(plan, texts, warn):
                     entries.pop(ident, None)
                     warn("duplicate_registration", locator=loc, doc=ident, action="withheld both; resolve IDs")
                     continue
-                path_value = obj["source"]
-                if prefix and not path_value.startswith(prefix + "/"):
-                    path_value = prefix + "/" + path_value
                 doc = {"source": path_value, "evidence": loc,
                        "registry_row": loc, "metadata": {}}
                 if obj.get("sha256"):
@@ -104,7 +105,8 @@ def expand(plan, texts, warn):
             warn("table_error", source=path, role=kind, reason=str(e))
         if kind == "registry":
             for ident in sorted(blocked):
-                entries[ident] = {"source":"", "withheld":True, "aliases":declared_names[ident]}
+                entries[ident] = {"source":"", "withheld":True, "aliases":declared_names[ident],
+                                  "reserved_paths": declared_paths.get(ident, [])}
             for ident, override in plan.get("documents", {}).items():
                 if ident in blocked:
                     continue

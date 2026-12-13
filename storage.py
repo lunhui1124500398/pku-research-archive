@@ -217,7 +217,21 @@ def verify(out, root, seal, skip_source=False, check_final=True):
                 replayed += 1
     except Exception as e:
         errors.append({"error": "index integrity/replay: " + str(e)})
+    delivery_status = None
+    if check_final and not skip_source and seal.get("final") and not errors:
+        try:
+            settings = read(safe(out, "settings.json"))
+            if "delivery" in settings:
+                from delivery import check
+                report = read(safe(out, "contract_check.json"))
+                replay = check(settings["delivery"], read(safe(out, "result.json")), root, out,
+                               seal["sources"], settings.get("text_mib", 8))
+                delivery_status = "passed" if replay["ok"] else "partial"
+                if replay != report.get("delivery") or (not replay["ok"] and not report.get("partial_reason")):
+                    errors.append({"error": "delivery differs from handover record", "replay": replay})
+        except Exception as exc:
+            errors.append({"error": "delivery replay: " + str(exc)})
     return {"ok": not errors, "sources_checked": source_count, "source_check_skipped": skip_source,
             "final_paths": sorted(seal.get("final", {})) if check_final else [],
             "artifacts_checked": output_count, "queries_replayed": replayed,
-            "version_check": links, "pairs_rechecked":pair_count, "errors": errors}
+            "version_check": links, "pairs_rechecked":pair_count, "delivery_status": delivery_status, "errors": errors}

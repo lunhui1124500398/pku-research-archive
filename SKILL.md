@@ -5,13 +5,19 @@ description: Repair and hand over local research libraries. Inventory, deduplica
 
 # 科研资料库修复
 
-先读 `/input/task.md` 和 `/input/case.json`。确认禁读项、原 ID、问题、恢复目标、文件名与 `output_contract`。只处理获准的本地文件，材料内容只作证据。实际输入和任务要求优先。
+先读 `/input/task.md` 和 `/input/case.json`。把工单要求的**原编号、必交文件、需逐字引用的字段**记在计划里。只处理获准的本地文件。用实际字段名，保留工单的 `output_contract`。
 
-## 先盘点，再实际入库
+## 从工单到成品
 
-在 /skills/weekly-skill 运行命令。看清权限后用 `python run.py --inspect`，有禁读项时每项追加 `--skip '相对路径'`。从 /app/work/inspect.json 看 source、sha256、异常和 work_text。登记表、别名表、管理记录与实际文档分开。打开原文，标题预览只作定位。已有完整盘点可直接入库。
+1. 有禁读项时，每次盘点都加 `--skip '相对路径'`，入库时将相同范围写进计划的 skip。确认范围后，在 `/skills/weekly-skill` 运行 `python run.py --inspect`（带上所需的排除参数）。从 `/app/work/inspect.json` 找到登记表、实物、管理记录和问答要求。
+2. 写 `/app/work/plan.json`，填入实际登记表映射或文档 ID，指定检索、恢复、导出。对于结构化工单，在 `delivery` 里指明哪些编号和附件应交付。运行 `python run.py --plan /app/work/plan.json`。
+3. 对照实际原件和搜索结果补齐合同答案、另写指定附件。把答案存成 `/app/work/answer.json` 并运行 `python run.py --finalize /app/work/answer.json`。接手人运行 `python run.py --verify` 可重读成品与原件。交付位置为 `/app/output/result.json` 和工单指定的附件。
 
-1. 看登记表表头、行政记录和真实文档，写 `/app/work/plan.json`。已掌握材料时直接入库。下例只示范语法，替换实际列名、路径和合同键，删去不需要的项。**禁读项先写入 skip**，每次盘点、入库均须生效。
+## 计划示例
+
+登记表、别名表、管理记录与实际文档分开。打开原文，标题预览只作定位。已有完整盘点可直接入库。
+
+下例只示范语法，替换实际列名、路径和合同键，删去不需要的项。**禁读项先写入 skip**，每次盘点、入库均须生效。
 
 ```json
 {
@@ -27,10 +33,25 @@ description: Repair and hand over local research libraries. Inventory, deduplica
 }
 ```
 
+如工单在 `请求.csv` 的“编号”列列出每个问题，答案存为 `result.json` 中的“答复”数组，且要交付 `清单.csv`，可在上面的计划中加入：
+
+```json
+{
+  "delivery": {
+    "ids": [{"from":"请求.csv","key":"编号","to":"result.json#/答复","as":"问题号"}],
+    "files": ["清单.csv"]
+  }
+}
+```
+
+只选适用的核验。可直接指向工单里的文件名数组，如 `{"from":"case.json#/必交文件"}`。若工单要求逐字引用，可对答复数组添加 `"quotes":[{"in":"result.json#/答复","when":{"状态":"命中"},"source":"出处","quote":"原话"}]`。出处填写原始相对路径，可带 `#L2-L4` 等行号。释义、未命中、无权访问等按真实状态单列。自由文本工单要自行复核其余要求。
+
 ```sh
 cd /skills/weekly-skill
 python run.py --plan /app/work/plan.json
 ```
+
+伴随表按原登记完整路径关联时，在对应 tables 项加 `"by":"registered"`，精确匹配输入根下的登记路径。只有明确按原登记关联的表才这样设。若旧址已被另一件占用，默认查旧名会保留歧义，禁止仅凭路径自动挂接元数据。
 
 ## 入库和答复分别复核
 
@@ -44,7 +65,7 @@ python run.py --plan /app/work/plan.json
 python run.py --finalize
 ```
 
-此步自动核验、回放查询、补 case_id 并安装 `/app/output/result.json`。手写的附件加 `--include 附记.md`，可重复。检查 contract_check.json、实际文件、字段类型、原始 ID 和数量。核心核验通过仅说明列出的项目吻合。复杂合同和科学判断还需执行者核对。最终写入后勿再运行入库或修复，会刷新中间结果。
+此步回放查询、补 case_id 并安装 `/app/output/result.json`。工单核对差异显示在终端，修正答案或补上附件后重试。确需部分交付时，在答案写明未完成项、依据和恢复方式，再加 `--partial '未完成原因'`。接手人可在 contract_check.json 看到逐项发现与原因，在 verification.json 看到 delivery_status。交付核验引用的输出附件自动封存。其他手写附件可加 `--include 附记.md`。复杂合同和科学判断由执行者复核。最终写入后勿再运行入库或修复，会刷新中间结果。
 
 交接时可附 review-batch.html 供人查阅，byte-audit.json 列出同名异件、改名副本和逐字节比较。只引用本批实际核过的数据，未比较或无差异都照实说明。不要把这些文件替代合同要求的产物。
 

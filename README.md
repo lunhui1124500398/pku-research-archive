@@ -1,12 +1,10 @@
-# 可复核的科研资料库修复工具　1.4
-
-## 完整版本与复现
-
-[v1 · 基础归档与索引回放](https://github.com/lunhui1124500398/pku-research-archive/tree/1a0bb8aba4f4d76fd5f7143862fa9483fb7ca5b9)　｜　[v2 · 表格映射与版本导航](https://github.com/lunhui1124500398/pku-research-archive/tree/69d5db98c159c4020474eec50d5d4f1819abd5df)　｜　[v3 · 断口和歧义核验](https://github.com/lunhui1124500398/pku-research-archive/tree/5f27c13cecbd8c69587980083f80c2c60cffbcae)　｜　[v4 · 逐字节对照与离线阅读页](https://github.com/lunhui1124500398/pku-research-archive/tree/2c57e076e0f4bce41bcff9386d5322e6e87075c4)
-
-每个链接指向当时完整的代码和说明。复跑时在同一版本的目录里执行 python selftest.py，用独立的工作目录和输出目录。旧版用于复查历史结果，日常使用建议选最新版。
+# 可复核的科研资料库修复工具　1.5
 
 适用于手头已有一批本地文件，需要把原件、散落副本、历史登记、问答依据和可检索目录交接给下一位维护者的场景。实际操作都在输出副本上完成。对接账户、原位重命名、解锁受限材料、判定学术版本权威性和自动生成科研结论不在其能力范围内。
+
+## 旧路径被占用时
+
+以完整字节摘要判定当前实物，以原登记判定历史称呼。若 B 的登记路径现在是 C 的副本而 B 已移位，查旧名会提示两个候选。普通伴随表不按歧义键分配字段。只有明确使用登记相对路径作键的表，才在该项填 `"by":"registered"`。例如 `{"source":"分配.csv","key":"登记路径","by":"registered","fields":{"project":"项目"}}`。逐字匹配完整输入相对路径，重名登记或登记件不可用时留缺口。
 
 ## 打开一份交接记录
 
@@ -41,6 +39,27 @@ python run.py --input demo/input --work demo/work2 --output demo/out2 --finalize
 
 `partial` 提醒执行 Agent 尚需满足原合同。第二条命令检查并安装合成示例的答案。不得将这个示例用作任务输入或答案。实际调用按 [SKILL.md](SKILL.md) 从工单构造自己的计划。
 
+## 交付时核对原工单
+
+从登记表提取所有原编号，然后逐个查最终答案或指定的交接表。只有工单明确要求的检查才写进计划的 `delivery`。例如档案馆有一张织物查件单，每项只能出现一次，只有找到实物的行才要求附上逐字摘录。可用以下计划片段：
+
+```json
+{
+  "delivery": {
+    "ids":[{"from":"查件.csv","key":"编号","to":"result.json#/答复","as":"请求号"}],
+    "files":[{"from":"case.json#/交付文件","key":"相对路径"}],
+    "quotes":[{"in":"result.json#/答复","when":{"状态":"找到"},"source":"原件位置","quote":"摘录"}]
+  }
+}
+```
+
+- `ids` 比较两边编号及其出现次数。源表从已授权输入读取，交付表从输出读取。`key` 默认为 `id`，`as` 默认沿用 `key`。CSV/TSV 编号按原字符串处理，保留前导零。JSON 数字与字符串分别核对。如果表格直接列出编号字符串，可显式写 `"key":null`。表格支持 UTF-8 的 CSV、TSV、JSONL、JSON 数组及 `文件.json#/层/数组`；行字段可写点分隔路径，含点的原键优先。
+- `files` 接受相对输出的文件名，也可借 `from` 读取原工单的文件名数组；数组元素为对象时用 `key` 取文件名。指定附件可以是任意文件类型。核实存在后，程序保存其字节摘要。要核验附件里的编号，令 `ids.to` 指向该交接表。
+- `quotes` 重读指定原件，并核对所选行的逐字摘录。按 `when` 中各字段的精确值筛行，未设 `when` 则检查该表每行。每条被选中的行应有非空 `quote` 和 `source`（可映射到原列名）。原件位置可写相对路径，或带提取文本定位 `#L2`、`#L2-L4`、`#p2:L8-L9`。页从 1 起算，行号为整个提取文本的行号。支持格式和逐件文本上限见下文。扫描件、释义、没有资料的行按工单另列说明。计数为零时确认筛选条件与原工单语义一致。
+- 从 `--finalize` 的输出查看差异。未满足的核对项会阻止本次安装；可先修正并重试。缺件确实无法取得时，在答案记录缺口后加 `--partial '原因'` 保留部分结果及差异。此选项针对尚有差异的交付核验；合同类型与归档完整性仍需通过。核对规则、最终结果、逐项发现分别位于 `settings.json`、`result.json`、`contract_check.json`。接手人对相同输入和输出执行 `--verify` 会重读比对。明确记录的缺口未发生变化时，归档核验可返回 `ok: true`，同时显示 `delivery_status: partial`。如后来补齐附件，请重新收口。没有选交付核验的批次保留原用法。
+
+运行 `python check_delivery.py` 可复算一个完整的合成查件单。程序真的交付并核验附件，分别修改原编号、逐字证据和附件，最后复核部分交付及修正的成品。
+
 ## 已有登记表或指定导出格式
 
 `SKILL.md` 的两步例子适合有登记表的批次。`selftest.py --keep demo` 也会写出 `demo/mapped-work/plan.json`、`draft.json` 和 `demo/mapped-output/`，可对照缺件恢复和自定义字段。计划可用 `--plan 路径` 或 `--plan -` 从标准输入接收。脚本只读取已获准盘点的表。
@@ -49,7 +68,7 @@ python run.py --input demo/input --work demo/work2 --output demo/out2 --finalize
 2. `versions`、`queries`、`restore` 既接收数组，也接受 `{"from":"文件","目标键":"原列名"}`。原字段名一致时只写 `from`。版本行自动定位。`restore_gaps` 仅对哈希已匹配的登记缺口按模板写出。`registered` 总是登记路径，`source` 始终是实际取件处，`{name}`、`{stem}`、`{ext}` 取登记名，`{actual_name}` 取供件名。
 3. `exports` 把目标相对路径映射到数据集名或列映射。`{"交接.tsv":{"from":"documents","编号":"id","题名":"metadata.title"}}` 生成两列。支持 CSV、TSV、JSON 和 JSONL。缺列写空并记 `missing_mapping`。用于结果的导出行保留原数值和数组类型。生成文件纳入校验。已改动的旧导出需另选路径或换新输出目录。
 4. `result` 直接按合同组织对象。以 `@` 开头的字符串引用数据集或字段，`@@` 表示字面量 `@`。可用 `documents`、`manifest`、`aliases`、`versions`、`relations`、`changes`、`searches`、`issues`、`recovery`、`restored`、`index`、`summary`、`case_id` 或完整导出文件名。如 `"@summary.archived"`、`"@searches.0.hits"`。点号访问嵌套键和从零开始的数组下标。未定义引用请改计划或自行写完整答案。
-5. 审阅并补全工作目录 `draft.json`，运行无参数 `--finalize`。若改用外部答案，传 `--finalize 路径`。收口可加 `--include 文件`，相对输出、逐文件重复。每次收口以当次指定的附件为准。再用 `--verify` 可发现结果、合同检查报告、导出表及指定附件的字节变动。未指定的手工文件须另查。
+5. 审阅并补全工作目录 `draft.json`，运行无参数 `--finalize`。若改用外部答案，传 `--finalize 路径`。工单核验引用的输出附件自动列入封存。也可加 `--include 文件`，相对输出、逐文件重复。再用 `--verify` 可发现结果、合同检查报告、导出表及指定附件的字节变动。未指定的手工文件须另查。
 
 ### 导出相对路径和直系关系
 
@@ -103,7 +122,7 @@ python run.py --input demo/input --work demo/work2 --output demo/out2 --finalize
 
 ### 登记缺口与别名冲突
 
-运行 `python check_gaps.py`。同一组四项登记中，两项共用旧名。分别保持原位、缺一份、限制一份和移动一份。检查器逐项核实同名字段没有错配，完整部分的后继仍可检索，恢复成功必须有逐字节一致的实物。只给出错误编号或没有授权不构成可以恢复的依据。
+运行 `python check_gaps.py`。同一组四项登记中，两项共用旧名。分别保持原位、缺一份、限制一份、移动一份和移动后原位被另一件副本占用。检查器逐项核实同名字段没有错配，完整部分的后继仍可检索，恢复成功必须有逐字节一致的实物。只给出错误编号或没有授权不构成可以恢复的依据。
 
 - coverage.json 对每个已识别的登记 ID 保留一行，含已入库、改名副本找回、缺件、受限与复制失败。可用 `"from":"coverage"` 导出，或在结果模板引用 `"@coverage"`。无 ID 的行及有误的表另查 issues.json。此表针对登记与落库，路径范围仍看 manifest.jsonl。恢复请求的逐项结果看 recovery.json，restored 仅包含已验证成功的请求。
 - 名称判断包含登记中未交件的旧名。先处理别名表再匹配字段。旧名有多个登记时，不把经费或年份自动赋给唯一可读的文件。即便检索只返回一个命中，也要查 ambiguous_aliases。别名表本身优先用唯一 ID，不依赖多层别名传递。
@@ -114,3 +133,9 @@ python run.py --input demo/input --work demo/work2 --output demo/out2 --finalize
 ### 文献身份
 
 paper_identity.py 只把文档开头、独立参考文献标题以前的明确 DOI 标签作为候选。多个不一致标签会标记 doi_review。先核对登记与原件，再用 DOI 检索。参考文献中出现的标识和文件名都不足以判定资料身份。该功能不查注册机构，复杂的标点、排版或缺失标题需要人工核对。去重仍依据完整内容摘要。
+
+## 历史快照
+
+本页为当前版本。需要重放旧结果时请使用对应快照中的说明和全部文件。
+
+[v1 · 基础归档与索引回放](https://github.com/lunhui1124500398/pku-research-archive/tree/1a0bb8aba4f4d76fd5f7143862fa9483fb7ca5b9)　｜　[v2 · 表格映射与版本导航](https://github.com/lunhui1124500398/pku-research-archive/tree/69d5db98c159c4020474eec50d5d4f1819abd5df)　｜　[v3 · 断口和歧义核验](https://github.com/lunhui1124500398/pku-research-archive/tree/5f27c13cecbd8c69587980083f80c2c60cffbcae)　｜　[v4 · 逐字节对照与离线阅读页](https://github.com/lunhui1124500398/pku-research-archive/tree/2c57e076e0f4bce41bcff9386d5322e6e87075c4)
